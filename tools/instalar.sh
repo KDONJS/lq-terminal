@@ -6,25 +6,45 @@
 #
 #   sh tools/instalar.sh            compila (release) e instala
 #   sh tools/instalar.sh --quake    además arranca la terminal desplegable (Ctrl+º) al iniciar sesión
+#   sh instalar.sh                  lo mismo desde el zip de una release, sin compilar
+#   sh tools/instalar.sh --paquete DIR   solo compila y arma DIR/lucqa-term.app (lo usa release-mac.sh)
 #
 # Para actualizar, vuelve a ejecutarlo con lucqa-term cerrada. Lo quita tools/desinstalar.sh.
 set -eu
-cd "$(dirname "$0")/.."
+here=$(cd "$(dirname "$0")" && pwd)
 
 quake=0
-for a in "$@"; do
-    case "$a" in
+pack=""
+while [ $# -gt 0 ]; do
+    case "$1" in
         --quake) quake=1 ;;
-        *) echo "uso: sh tools/instalar.sh [--quake]" >&2; exit 2 ;;
+        --paquete) [ $# -ge 2 ] || { echo "uso: --paquete DIR" >&2; exit 2; }; pack=$2; shift ;;
+        *) echo "uso: sh tools/instalar.sh [--quake] [--paquete DIR]" >&2; exit 2 ;;
     esac
+    shift
 done
 
 [ "$(uname)" = Darwin ] || { echo "instalar.sh es para macOS (en Windows: tools/instalar.ps1)" >&2; exit 1; }
-cargo build --release
 
 app="$HOME/Applications/lucqa-term.app"
 id="io.github.kdonjs.lucqa-term"
+
+# Desde el zip de una release el paquete ya está junto a este script: se copia, sin compilar.
+# Lo bajado de internet lleva la marca de cuarentena y Gatekeeper no abriría una app sin
+# firma de Apple: se le quita a la copia instalada (la firma local va dentro del paquete).
+if [ -z "$pack" ] && [ -d "$here/lucqa-term.app" ]; then
+    rm -rf "$app"
+    mkdir -p "$HOME/Applications"
+    ditto "$here/lucqa-term.app" "$app"
+    xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
+else # desde el código: se compila y se arma el paquete
+cd "$here/.."
+cargo build --release
 version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+if [ -n "$pack" ]; then
+    mkdir -p "$pack"
+    app="$(cd "$pack" && pwd)/lucqa-term.app"
+fi
 
 # El paquete: los dos binarios juntos (lucqa-term busca lucqa a su lado) y el ícono.
 rm -rf "$app"
@@ -67,6 +87,11 @@ PLIST
 
 # Firma local (sin certificado): Apple Silicon no ejecuta binarios sin firmar.
 codesign --force --deep --sign - "$app" >/dev/null 2>&1 || true
+if [ -n "$pack" ]; then
+    echo "paquete: $app"
+    exit 0
+fi
+fi # desde el código
 
 # Enlaces en ~/.local/bin (solo se sustituyen los que son nuestros o no existen).
 mkdir -p "$HOME/.local/bin"
