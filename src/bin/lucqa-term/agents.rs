@@ -31,25 +31,6 @@ pub enum Agent {
 /// Sin que el símbolo cambie durante este tiempo, el agente ha parado.
 pub const IDLE_AFTER: Duration = Duration::from_millis(2500);
 
-/// Qué dice una notificación de un programa: OSC 9;texto (la de iTerm2; las de ConEmu,
-/// 9;número;…, no lo son) u OSC 777;notify;título;texto.
-pub fn notification(code: &str, text: &str) -> Option<String> {
-    match code {
-        "9" => {
-            let first = text.split(';').next().unwrap_or("");
-            (!text.is_empty() && first.parse::<u32>().is_err()).then(|| text.to_string())
-        }
-        "777" => {
-            let mut it = text.splitn(3, ';');
-            (it.next() == Some("notify")).then(|| {
-                let (title, body) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-                if body.is_empty() { title.to_string() } else { body.to_string() }
-            })
-        }
-        _ => None,
-    }
-}
-
 /// "hace 2 min", "hace 30 s"…
 pub fn ago(t: Instant) -> String {
     let s = t.elapsed().as_secs();

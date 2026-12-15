@@ -642,7 +642,7 @@ impl Term {
     fn osc_done(&mut self) {
         let s = String::from_utf8_lossy(&self.osc).into_owned();
         let Some((code, text)) = s.split_once(';') else { return };
-        if let Some(n) = crate::agents::notification(code, text) {
+        if let Some(n) = notification(code, text) {
             self.notify = Some(n);
         }
         match code {
@@ -775,6 +775,7 @@ impl Term {
     /// Teclas que llevan el cursor de la línea en edición a la selección del ratón [a, b)
     /// (posiciones absolutas) y la seleccionan allí; con a == b solo mueven el cursor.
     /// None si no se está editando o si la selección no cae en la línea de la orden.
+    #[cfg_attr(not(windows), allow(dead_code))] // clic para mover el cursor: aún solo en Windows
     pub fn edit_keys(&self, a: (u64, usize), b: (u64, usize)) -> Option<String> {
         let (pos, len, mark) = self.edit?;
         if self.in_alt() || self.cols < 2 {
@@ -860,6 +861,25 @@ impl Term {
             }
         }
         out
+    }
+}
+
+/// Qué dice una notificación de un programa: OSC 9;texto (la de iTerm2; las de ConEmu,
+/// 9;número;…, no lo son) u OSC 777;notify;título;texto.
+pub fn notification(code: &str, text: &str) -> Option<String> {
+    match code {
+        "9" => {
+            let first = text.split(';').next().unwrap_or("");
+            (!text.is_empty() && first.parse::<u32>().is_err()).then(|| text.to_string())
+        }
+        "777" => {
+            let mut it = text.splitn(3, ';');
+            (it.next() == Some("notify")).then(|| {
+                let (title, body) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                if body.is_empty() { title.to_string() } else { body.to_string() }
+            })
+        }
+        _ => None,
     }
 }
 

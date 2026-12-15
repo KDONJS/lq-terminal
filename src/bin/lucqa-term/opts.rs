@@ -74,7 +74,7 @@ pub fn all() -> (Vec<Opt>, usize) {
             key: "LUCQA_FONT_SIZE",
             label: "Tamaño de letra",
             hint: "Ctrl++ y Ctrl+- lo cambian solo hasta cerrar; Ctrl+0 vuelve a este.",
-            kind: Kind::Num { min: 6, max: 40, step: 1, def: crate::FONT_PT, unit: " pt" },
+            kind: Kind::Num { min: 6, max: 40, step: 1, def: crate::app::FONT_PT, unit: " pt" },
         },
         Opt {
             key: "LUCQA_QUAKE_HEIGHT",
