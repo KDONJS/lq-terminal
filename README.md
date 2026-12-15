@@ -67,8 +67,9 @@ tu proyecto e IA bajo demanda con `?` y `??`.
 La misma shell y la misma terminal, hechas para macOS y también sin dependencias: la
 ventana habla con AppKit por el runtime de Objective-C, el texto se dibuja con CoreText y
 cada pestaña es un pseudoterminal de Unix (`forkpty`). El emulador (`vt.rs`) y la lógica
-de las pestañas son los mismos que en Windows. Se desarrolla en la rama `port/mac-linux`
-y aún no hay release: de momento hay que [compilarla e instalarla](#instalar) con
+de las pestañas son los mismos que en Windows. Desde la v0.2.0 hay
+[release](https://github.com/KDONJS/lq-terminal/releases/latest) para Apple Silicon (ver
+[Requisitos](#requisitos)); también se puede [compilar e instalar](#instalar) con
 `tools/instalar.sh`. Probada en macOS 26 con Apple Silicon.
 
 ![lucqa-term en macOS con cuatro pestañas: un agente trabajando, otro que espera una respuesta, otro que ya terminó y una shell con ls y el prompt "estelar"](docs/capturas/mac-terminal.png)
@@ -108,7 +109,8 @@ que lo vieras.
   [modo de prueba](#pruebas-de-punta-a-punta).
 
 **Aún no:** firmar el paquete con un certificado de Apple (los avisos se muestran con
-`osascript` y al pulsarlos no llevan a la pestaña: hay que volver a lucqa-term) y release.
+`osascript` y al pulsarlos no llevan a la pestaña: hay que volver a lucqa-term) y una
+release para los Mac con Intel.
 Linux vendrá después (la shell ya compila para él).
 
 Los atajos son los de macOS:
@@ -131,13 +133,19 @@ Los atajos son los de macOS:
 ## Requisitos
 
 - Windows 10 1809 o posterior (mejor Windows 11).
-- macOS (en desarrollo): probado en macOS 26 con Apple Silicon; hay que compilarla.
+- macOS 11 o posterior (en desarrollo): probado en macOS 26 con Apple Silicon.
 - Para compilar: [Rust](https://rustup.rs); en Windows, con la toolchain MSVC (la de por defecto).
 
 **Sin compilar:** descarga el zip de la última [release](https://github.com/KDONJS/lq-terminal/releases/latest),
 descomprímelo y ejecuta `pwsh -ExecutionPolicy Bypass -File .\instalar.ps1` dentro de esa carpeta.
 Los `.exe` no están firmados: la primera vez Windows SmartScreen puede avisar
 (*Más información* → *Ejecutar de todas formas*).
+
+**Sin compilar, en macOS (Apple Silicon):** descarga `lucqa-vX.Y.Z-macos-arm64.zip` de la
+misma release, descomprímelo y ejecuta `sh instalar.sh` dentro de esa carpeta (en la
+Terminal). Instala lo mismo que [desde el código](#instalar), sin compilar. El paquete no
+está firmado por Apple: ábrelo con `instalar.sh` (le quita la marca de «descargado de
+internet»), no con doble clic desde el zip, o macOS no lo dejará abrir.
 
 ## Contenido
 
@@ -155,7 +163,7 @@ cargo build --release
 .\target\release\lucqa.exe           # solo la shell, en la consola actual
 ```
 
-En macOS (rama `port/mac-linux`):
+En macOS:
 
 ```sh
 cargo build --release
@@ -194,6 +202,19 @@ gatito como ícono: sale en Launchpad, Spotlight y el Dock), firmado en local, y
 de tu shell de inicio de sesión (Homebrew, cargo…), como Terminal.app. Para actualizar,
 vuelve a ejecutar `instalar.sh` con lucqa-term cerrada. Desinstalar no toca tu historial,
 tu `.lucqarc` ni tus opciones.
+
+### Publicar una release
+
+Con la versión nueva en `Cargo.toml` ya en `master`:
+
+1. **Windows:** `cargo build --release`, el zip `lucqa-vX.Y.Z-windows-x64.zip` (carpeta
+   `lucqa-vX.Y.Z` con los dos `.exe`, `instalar.ps1` y `desinstalar.ps1`), los dos `.exe`
+   sueltos y `SHA256SUMS.txt`, en una release en borrador: `gh release create vX.Y.Z --draft`.
+2. **macOS**, en un Mac con Apple Silicon y el `master` al día: `sh tools/release-mac.sh`.
+   Compila, arma `lucqa-vX.Y.Z-macos-arm64.zip`, lo prueba (versión, shell y terminal en
+   modo de prueba, en una carpeta de usuario aparte), lo sube a esa release y añade su
+   línea a `SHA256SUMS.txt`. Con `--sin-subir` solo deja el zip en `target/release-mac`.
+3. Publicar el borrador.
 
 ## La terminal (`lucqa-term`)
 
