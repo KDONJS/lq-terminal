@@ -3,6 +3,7 @@ name = "lucqa"
 version = "0.1.0"
 edition = "2021"
 description = "Shell y terminal ligeras para Windows, pensadas para trabajar con agentes de IA; sin dependencias"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/KDONJS/lq-terminal"
 readme = "README.md"
 
