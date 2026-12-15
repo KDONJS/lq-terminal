@@ -148,7 +148,7 @@ pub fn autocd_dir(line: &str) -> Option<String> {
         return None;
     }
     let dir = if d.len() >= 3 && d.chars().all(|c| c == '.') {
-        vec![".."; d.len() - 1].join("\\")
+        vec![".."; d.len() - 1].join(std::path::MAIN_SEPARATOR_STR)
     } else if let Some(rest) = d.strip_prefix('~') {
         format!("{}{rest}", crate::parse::home())
     } else {
@@ -165,8 +165,9 @@ mod autocd_tests {
     fn autocd() {
         assert_eq!(autocd_dir(".."), Some("..".into()));
         assert_eq!(autocd_dir("\"..\""), Some("..".into()));
-        assert_eq!(autocd_dir("..."), Some("..\\..".into()));
-        assert_eq!(autocd_dir("src\\"), Some("src\\".into()));
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(autocd_dir("..."), Some(format!("..{sep}..")));
+        assert_eq!(autocd_dir(&format!("src{sep}")), Some(format!("src{sep}")));
         assert_eq!(autocd_dir("ls -l"), None);
         assert_eq!(autocd_dir("no-existe-xyz"), None);
     }

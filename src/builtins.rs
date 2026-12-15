@@ -7,7 +7,6 @@ use crate::term::{self, sgr};
 use crate::theme::{file_kind, FileIcons};
 use crate::{arith, jump, procs, unix};
 use std::io::{self, Write};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use std::{env, fs};
@@ -526,6 +525,39 @@ const A_SYSTEM: u32 = 0x4;
 const A_DIR: u32 = 0x10;
 const A_REPARSE: u32 = 0x400;
 
+/// Atributos de archivo al estilo Windows (A_*), también en Unix.
+#[cfg(windows)]
+pub fn attrs(md: &fs::Metadata) -> u32 {
+    std::os::windows::fs::MetadataExt::file_attributes(md)
+}
+/// En Unix se sintetizan: carpeta, enlace y solo lectura. Lo oculto va por el punto inicial.
+// ponytail: un enlace a carpeta no marca A_DIR (habría que seguirlo); basta para ls/tree/find.
+#[cfg(not(windows))]
+pub fn attrs(md: &fs::Metadata) -> u32 {
+    let mut a = 0;
+    if md.is_dir() {
+        a |= A_DIR;
+    }
+    if md.file_type().is_symlink() {
+        a |= A_REPARSE;
+    }
+    if md.permissions().readonly() {
+        a |= A_RO;
+    }
+    a
+}
+
+/// Última escritura como FILETIME (100 ns desde 1601), lo que espera `term::local_time`.
+#[cfg(windows)]
+fn mtime(md: &fs::Metadata) -> u64 {
+    std::os::windows::fs::MetadataExt::last_write_time(md)
+}
+#[cfg(not(windows))]
+fn mtime(md: &fs::Metadata) -> u64 {
+    let since = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    (since.as_secs() + 11_644_473_600) * 10_000_000 + since.subsec_nanos() as u64 / 100
+}
+
 struct Ent {
     name: String,
     len: u64,
@@ -535,7 +567,7 @@ struct Ent {
 
 impl Ent {
     fn new(name: String, md: &fs::Metadata) -> Self {
-        Ent { name, len: md.file_size(), attrs: md.file_attributes(), mtime: md.last_write_time() }
+        Ent { name, len: md.len(), attrs: attrs(md), mtime: mtime(md) }
     }
     fn dir(&self) -> bool {
         self.attrs & A_DIR != 0
@@ -623,7 +655,7 @@ fn show(v: &[Ent], long: bool, one: bool, t: &mut Io) {
     let cell = |e: &Ent| {
         let mut n = e.name.clone();
         if e.dir() {
-            n.push('\\');
+            n.push(std::path::MAIN_SEPARATOR);
         }
         let icon = icons.as_ref().map(|i| i.get(&e.name, e.dir())).unwrap_or_default();
         let w = icon.chars().count() + n.chars().count();
@@ -816,7 +848,7 @@ fn tree_walk(dir: &Path, prefix: &str, level: usize, o: &TreeOpts, counts: &mut 
 fn size_of(p: &Path) -> Option<u64> {
     let md = fs::symlink_metadata(p).ok()?;
     if !md.is_dir() {
-        return Some(md.file_size());
+        return Some(md.len());
     }
     let mut total = 0;
     let mut stack = vec![p.to_path_buf()];
@@ -827,13 +859,13 @@ fn size_of(p: &Path) -> Option<u64> {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let Ok(md) = e.metadata() else { continue };
-            if md.file_attributes() & A_REPARSE != 0 {
+            if attrs(&md) & A_REPARSE != 0 {
                 continue;
             }
             if md.is_dir() {
                 stack.push(e.path());
             } else {
-                total += md.file_size();
+                total += md.len();
             }
         }
     }
@@ -870,7 +902,7 @@ fn du(a: &[String], t: &mut Io) -> R {
         for (n, name, dir) in &v {
             let fill = (n * 20).div_ceil(top) as usize;
             let bar = format!("{}{}", "█".repeat(fill.min(20)), "░".repeat(20 - fill.min(20)));
-            let shown = if *dir { format!("{name}\\") } else { name.clone() };
+            let shown = if *dir { format!("{name}{}", std::path::MAIN_SEPARATOR) } else { name.clone() };
             let name = sgr(if *dir { "1;34" } else { "" }, &shown, color);
             wl(t, &format!("{:>8}  {}  {name}", human(*n), sgr("36", &bar, color)));
         }
@@ -879,6 +911,7 @@ fn du(a: &[String], t: &mut Io) -> R {
     Ok(0)
 }
 
+#[cfg(windows)]
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteW(hwnd: isize, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
@@ -957,6 +990,7 @@ fn open(a: &[String]) -> R {
         // se abra no se cierre con la pestaña; si no se puede, ShellExecute directo.
         let full = std::path::Path::new(&p).canonicalize().map(|f| f.display().to_string().trim_start_matches(r"\\?\").to_string());
         let target = full.unwrap_or_else(|_| p.clone());
+        #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             let windir = std::env::var("windir").unwrap_or_else(|_| r"C:\Windows".into());
@@ -966,10 +1000,27 @@ fn open(a: &[String]) -> R {
                 continue;
             }
         }
-        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let r = unsafe { ShellExecuteW(0, w("open").as_ptr(), w(&p).as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
-        if r <= 32 {
-            return Err(format!("{p}: no se pudo abrir"));
+        #[cfg(windows)]
+        {
+            let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+            let r = unsafe { ShellExecuteW(0, w("open").as_ptr(), w(&p).as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+            if r <= 32 {
+                return Err(format!("{p}: no se pudo abrir"));
+            }
+        }
+        // `open` en macOS, `xdg-open` en Linux (el que abre según el escritorio).
+        #[cfg(unix)]
+        {
+            let tool = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let ok = std::process::Command::new(tool)
+                .arg(&target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                return Err(format!("{p}: no se pudo abrir"));
+            }
         }
     }
     Ok(0)

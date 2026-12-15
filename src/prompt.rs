@@ -93,7 +93,7 @@ pub fn short_cwd() -> String {
     if cwd.len() >= h.len()
         && cwd.is_char_boundary(h.len())
         && cwd[..h.len()].eq_ignore_ascii_case(&h)
-        && matches!(cwd[h.len()..].chars().next(), None | Some('\\'))
+        && matches!(cwd[h.len()..].chars().next(), None | Some('\\' | '/'))
     {
         format!("~{}", &cwd[h.len()..])
     } else {

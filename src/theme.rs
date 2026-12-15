@@ -319,12 +319,12 @@ fn starship_dir() -> String {
         let rel = cwd.strip_prefix(&root).ok()?.to_path_buf();
         Some(Path::new(root.file_name()?).join(rel).display().to_string())
     }) {
-        Some(s) => s.trim_end_matches('\\').to_string(),
+        Some(s) => s.trim_end_matches(std::path::MAIN_SEPARATOR).to_string(),
         None => short_cwd(),
     };
-    let parts: Vec<&str> = shown.split('\\').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = shown.split(std::path::MAIN_SEPARATOR).filter(|s| !s.is_empty()).collect();
     if parts.len() > 3 {
-        format!("…\\{}", parts[parts.len() - 3..].join("\\"))
+        format!("…{}{}", std::path::MAIN_SEPARATOR, parts[parts.len() - 3..].join(std::path::MAIN_SEPARATOR_STR))
     } else {
         shown
     }
@@ -422,10 +422,10 @@ fn tundra(last: i32, took: Option<Duration>) -> String {
 fn path_seg(caps: &Caps) -> Seg {
     let cwd = short_cwd();
     let (lead, rest) = match cwd.strip_prefix('~') {
-        Some(r) => ("home", r.trim_start_matches('\\').to_string()),
+        Some(r) => ("home", r.trim_start_matches(std::path::MAIN_SEPARATOR).to_string()),
         None => ("folder", cwd.clone()),
     };
-    let mut parts: Vec<String> = rest.split('\\').filter(|s| !s.is_empty()).map(String::from).collect();
+    let mut parts: Vec<String> = rest.split(std::path::MAIN_SEPARATOR).filter(|s| !s.is_empty()).map(String::from).collect();
     if lead == "home" {
         parts.insert(0, "~".into());
     }

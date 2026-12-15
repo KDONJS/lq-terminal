@@ -7,7 +7,7 @@
 
 use crate::opts::{self, Opt};
 use crate::win::*;
-use crate::{fill, round_fill, wide_n, ANSI, BAR_BG, BG, CURSOR, FG, LINK, TAB_BG, TAB_DIM, TAB_HOVER};
+use crate::app::{fill, round_fill, wide_n, ANSI, BAR_BG, BG, CURSOR, FG, LINK, TAB_BG, TAB_DIM, TAB_HOVER};
 
 /// Sin ícono.
 pub const NO: char = '\0';
