@@ -41,6 +41,8 @@ desde el clic derecho.
 
 **Vuelves donde lo dejaste.** Al cerrar la ventana se guardan las pestañas (carpeta, nombre
 que les pusiste y agente) y al abrirla vuelven, cada Claude Code en **su** conversación.
+También se guardan mientras trabajas: si se va la luz o el equipo se cuelga, al volver
+recuperas la última.
 
 **Ligera de verdad.** Sin Electron, sin GPU, sin crates: un `.exe` de menos de 1 MB.
 
@@ -66,8 +68,8 @@ La misma shell y la misma terminal, hechas para macOS y también sin dependencia
 ventana habla con AppKit por el runtime de Objective-C, el texto se dibuja con CoreText y
 cada pestaña es un pseudoterminal de Unix (`forkpty`). El emulador (`vt.rs`) y la lógica
 de las pestañas son los mismos que en Windows. Se desarrolla en la rama `port/mac-linux`
-y aún no hay release: de momento hay que [compilarla](#compilar). Probada en macOS 26 con
-Apple Silicon.
+y aún no hay release: de momento hay que [compilarla e instalarla](#instalar) con
+`tools/instalar.sh`. Probada en macOS 26 con Apple Silicon.
 
 ![lucqa-term en macOS con cuatro pestañas: un agente trabajando, otro que espera una respuesta, otro que ya terminó y una shell con ls y el prompt "estelar"](docs/capturas/mac-terminal.png)
 
@@ -83,15 +85,31 @@ que lo vieras.
 |---|---|
 | ![Menú de la terminal en macOS con Opciones y el submenú de la fuente desplegados](docs/capturas/mac-opciones.png) | ![Menú de una pestaña en macOS: nueva pestaña, cambiar nombre, procesos y cerrar](docs/capturas/mac-menu-pestana.png) |
 
-**Ya funciona:** la shell entera (en cualquier terminal de macOS) y, en `lucqa-term`,
-pestañas con el estado de su agente, ficha con memoria, procesos y CPU, cambiar el nombre,
-el menú de la pestaña, el `▾` con SSH (los servidores de `~/.ssh/config`) y *Opciones*
-(guardadas en `~/.lucqa_opciones`), colores de 24 bits, logos del prompt y separadores
-powerline, selección, copiar y pegar, rueda o trackpad, y el [modo de prueba](#pruebas-de-punta-a-punta).
+**Funciona como en Windows:** la shell entera (también en Terminal.app o iTerm) y, en
+`lucqa-term`:
 
-**Aún no:** buscar en lo que salió, `⌘`+clic en rutas y URLs, editar la orden con el
-ratón, pegar imágenes, restaurar la sesión, avisos del sistema, modo Quake, paquete
-`.app` e instalador. Linux vendrá después (la shell ya compila para él).
+- pestañas con el estado de su agente, ficha con memoria, procesos y CPU, cambiar el
+  nombre, arrastrarlas para ordenarlas, cerrarlas con el clic central, su menú y el `▾`
+  con SSH (los servidores de `~/.ssh/config`) y *Opciones* (en `~/.lucqa_opciones`);
+- **avisos de macOS** cuando un agente de otra pestaña termina o te pide algo (al volver
+  a lucqa-term vas a esa pestaña), aviso si al salir un agente quedan procesos vivos, y la
+  insignia del Dock con el estado de la pestaña activa (`!` te necesita, `…` ocupada,
+  `42%` progreso, `✕` falló);
+- **sesión:** se guarda al salir y también mientras trabajas (si se va la luz, al volver
+  recuperas las pestañas), y al abrir vuelven, cada Claude Code en su conversación;
+- los programas de pantalla completa (vim, htop, lazygit, Claude Code) reciben el ratón y
+  el foco, la salida sincronizada evita el parpadeo y el cursor toma la forma que piden;
+- doble clic elige una palabra o ruta y triple clic la línea; el ratón edita la orden que
+  estás escribiendo; `⌘`+clic abre rutas (`src/main.rs:42:7`) y URLs; buscar con `⌘F`;
+  saltar entre órdenes con `⌘↑`/`⌘↓`; soltar archivos escribe sus rutas y pegar una
+  imagen la guarda como PNG y pega su ruta;
+- [modo Quake](#modo-quake-lucqa-term---quake) con un atajo global (`Ctrl+º`);
+- colores de 24 bits, logos del prompt y separadores powerline, y el
+  [modo de prueba](#pruebas-de-punta-a-punta).
+
+**Aún no:** firmar el paquete con un certificado de Apple (los avisos se muestran con
+`osascript` y al pulsarlos no llevan a la pestaña: hay que volver a lucqa-term) y release.
+Linux vendrá después (la shell ya compila para él).
 
 Los atajos son los de macOS:
 
@@ -102,6 +120,11 @@ Los atajos son los de macOS:
 | Copiar / pegar            | `⌘C` / `⌘V`                              | `Ctrl+Shift+C` / `Ctrl+V`       |
 | Tamaño de letra           | `⌘+` (o `⌘=`), `⌘-`, `⌘0`                | `Ctrl` `+` / `-`, `Ctrl+0`      |
 | Opciones                  | `⌘,`                                     | `Ctrl+,`                        |
+| Buscar en lo que salió    | `⌘F`; `⌘G` / `⌘⇧G` siguiente / anterior  | `Ctrl+Shift+F`                  |
+| Saltar entre órdenes      | `⌘↑` / `⌘↓`                              | `Ctrl+Shift+↑` / `Ctrl+Shift+↓` |
+| Abrir rutas y URLs        | `⌘`+clic                                 | `Ctrl`+clic                     |
+| Zoom con el ratón         | `⌘`+rueda o pellizco en el trackpad      | `Ctrl`+rueda                    |
+| Modo Quake                | `Ctrl+º` (`LUCQA_QUAKE_KEY`)             | `Win+º`                         |
 
 `Opción` no hace de `Alt`/Meta: en teclados como el español escribe `@`, `#`, `|`, `[`…
 
@@ -157,9 +180,20 @@ usuario (guarda el valor anterior en `path-anterior.txt`) y crea el acceso direc
 terminal desplegable (`Win+º`) al iniciar sesión. Para actualizar, vuelve a compilar y a
 ejecutar `instalar.ps1` con lucqa cerrado. Desinstalar no toca tu historial ni tu `.lucqarc`.
 
-En macOS todavía no hay instalador ni paquete `.app`: copia `lucqa` y `lucqa-term` de
-`target/release` a una carpeta de tu `PATH` (por ejemplo `~/.local/bin`). Tienen que ir
-juntos, porque `lucqa-term` busca `lucqa` a su lado.
+En macOS (también para tu usuario, sin `sudo`):
+
+```sh
+sh tools/instalar.sh                  # o con --quake
+sh tools/desinstalar.sh               # lo quita todo
+```
+
+Compila en modo release y crea `~/Applications/lucqa-term.app` (con `lucqa` dentro y el
+gatito como ícono: sale en Launchpad, Spotlight y el Dock), firmado en local, y los enlaces
+`lucqa` y `lucqa-term` en `~/.local/bin`. `--quake` arranca la terminal desplegable
+(`Ctrl+º`) al iniciar sesión. Abierta desde el Finder o el Dock, la terminal toma el `PATH`
+de tu shell de inicio de sesión (Homebrew, cargo…), como Terminal.app. Para actualizar,
+vuelve a ejecutar `instalar.sh` con lucqa-term cerrada. Desinstalar no toca tu historial,
+tu `.lucqarc` ni tus opciones.
 
 ## La terminal (`lucqa-term`)
 
@@ -268,7 +302,11 @@ juntos, porque `lucqa-term` busca `lucqa` a su lado.
   (un servidor MCP, un `npm run dev`…), llega un aviso; el clic derecho en la pestaña los
   lista (*Procesos*) y *Terminar los que quedaron vivos* los cierra.
 - **Sesión:** al cerrar la ventana se guardan sus pestañas en `%USERPROFILE%\.lucqa_sesion`
-  (carpeta, nombre y agente) y al abrir lucqa-term vuelven. Cada Claude Code se retoma en
+  (`~/.lucqa_sesion` en macOS: carpeta, nombre y agente) y al abrir lucqa-term vuelven.
+  Además, cada 10 s se mira si algo cambió (una pestaña nueva, otra carpeta, un agente que
+  empieza o termina) y, si cambió, se guarda ya, con la conversación de cada Claude Code:
+  si se va la luz o el sistema se cuelga, al volver se recupera la última. Se escribe en un
+  archivo aparte y luego se renombra, así que un corte a mitad nunca deja una sesión rota. Cada Claude Code se retoma en
   **su** conversación (`claude --resume <id>`, buscada por el título que tenía) y OpenCode
   con `opencode -c`. Opciones → *Al abrir, restaurar*: pestañas y agentes, solo pestañas o
   nada. Si se cierran todas las pestañas una a una no queda nada que recuperar. No se usa
@@ -276,9 +314,10 @@ juntos, porque `lucqa-term` busca `lucqa` a su lado.
 
 ### Modo Quake: `lucqa-term --quake`
 
-Una terminal que baja desde arriba de la pantalla con **Win+º** (la tecla de debajo de
-`Esc`, en cualquier distribución de teclado) y se esconde con el mismo atajo. Escondida
-no consume CPU. Volver a ejecutar `lucqa-term --quake` también la muestra o la esconde.
+Una terminal que baja desde arriba de la pantalla con **Win+º** (en macOS, **Ctrl+º**; la
+tecla de debajo de `Esc`, en cualquier distribución de teclado) y se esconde con el mismo
+atajo. Escondida no consume CPU. En Windows, volver a ejecutar `lucqa-term --quake` también
+la muestra o la esconde.
 
 - `LUCQA_QUAKE_KEY`: otro atajo, p. ej. `ctrl+alt+t`, `win+f12`, `ctrl+space`.
 - `LUCQA_QUAKE_HEIGHT`: alto en % de la pantalla (45 por defecto).
@@ -608,6 +647,7 @@ src/glyphs.rs      códigos de los íconos y separadores (compartido con la term
 build.rs           tabla de íconos y recurso .res con el ícono (sin rc.exe)
 assets/            lucqa.svg / lucqa.ico (el gatito), icons/*.png (logos), icons-src/*.svg
 tools/iconos.ps1   descarga los logos de svgl.app y rasteriza todo con Edge sin ventana
+tools/instalar.sh  macOS: paquete lucqa-term.app, enlaces en ~/.local/bin y --quake (desinstalar.sh lo quita)
 src/history.rs     historial persistente con carpeta y resultado, filtro de claves
 src/width.rs       ancho de caracteres (compartido con la terminal)
 
@@ -615,13 +655,15 @@ src/bin/lucqa-term/
   main.rs          elige la versión de cada sistema
   app.rs           Windows: ventana Win32, pestañas, modo Quake, búsqueda, pintado GDI con doble búfer
   mac.rs           macOS: ventana AppKit por objc_msgSend, texto CoreText, barra de pestañas, ficha y menús
+  mac/sistema.rs   macOS: avisos, insignia del Dock, sesión y modo Quake (atajo global de Carbon)
+  session.rs       sesión: pestañas y la orden que retoma cada agente (común)
+  links.rs         Ctrl/⌘+clic: reconocer URLs y rutas con línea (común) y abrirlas (por sistema)
   vt.rs            emulador VT: UTF-8, CSI/OSC/SGR, rejilla, historial, pantalla alternativa
   status.rs        estado del agente a partir del título, procesos y memoria (común)
   opts.rs          Opciones y ~/.lucqa_opciones (común)
   pty.rs           pseudoterminal: pty/windows.rs (ConPTY) y pty/unix.rs (forkpty)
   agents.rs        Windows: procesos del Job Object, avisos y sesión
   menu.rs          Windows: los menús `▾` y de pestaña, dibujados
-  links.rs         Windows: Ctrl+clic en URLs y rutas con línea
   taskbar.rs       Windows: progreso en la barra de tareas (ITaskbarList3, COM a mano)
   gdip.rs          Windows: GDI+ para logos en color y separadores powerline con antialiasing
   win.rs           Windows: declaraciones Win32
