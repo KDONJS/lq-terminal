@@ -3,22 +3,24 @@
 <h1 align="center">lucqa</h1>
 
 <p align="center">
-  <b>Shell y terminal para Windows, ligeras y pensadas para trabajar con agentes de IA.</b><br>
-  Rust sin dependencias · ~5 MB de RAM · Win32 + GDI + ConPTY · en español
+  <b>Shell y terminal para Windows y macOS, ligeras y pensadas para trabajar con agentes de IA.</b><br>
+  Rust sin dependencias · ~5 MB de RAM · Win32 + GDI + ConPTY en Windows · AppKit + CoreText en macOS · en español
 </p>
 
 ![lucqa-term con cuatro pestañas: un agente trabajando, otro que espera una respuesta, otro que ya terminó y una shell con ls y el prompt "estelar"](docs/capturas/terminal.png)
 
-> **English:** lucqa is a lightweight shell and terminal for Windows, written in Rust with
-> zero dependencies (~5 MB of RAM). Its tabs know what the AI coding agent inside them is
+> **English:** lucqa is a lightweight shell and terminal for Windows (macOS in progress),
+> written in Rust with zero dependencies (~5 MB of RAM). Its tabs know what the AI coding agent inside them is
 > doing (working, waiting for you, done), show each tab's memory and processes, and reopen
 > your agents in their own conversations after a restart. The docs are in Spanish.
 
 Son dos programas:
 
-- **`lucqa.exe`**: la shell (intérprete de comandos). Funciona en cualquier consola.
-- **`lucqa-term.exe`**: la terminal, con su propia ventana. Por defecto ejecuta `lucqa.exe`,
-  que busca en su misma carpeta; también puede abrir `pwsh`, `cmd` u otro programa.
+- **`lucqa`** (`lucqa.exe` en Windows): la shell (intérprete de comandos). Funciona en
+  cualquier consola: la de Windows, Terminal.app, iTerm…
+- **`lucqa-term`** (`lucqa-term.exe`): la terminal, con su propia ventana. Por defecto
+  ejecuta `lucqa`, que busca en su misma carpeta; también puede abrir `pwsh`, `cmd`, `zsh`
+  u otro programa.
 
 ## Por qué lucqa
 
@@ -58,10 +60,56 @@ tu proyecto e IA bajo demanda con `?` y `??`.
 |---|---|
 | ![Menú de la terminal con el submenú de Opciones desplegado](docs/capturas/opciones.png) | ![Menú de una pestaña: cambiar nombre, procesos y cerrar](docs/capturas/menu-pestana.png) |
 
+## macOS (en desarrollo)
+
+La misma shell y la misma terminal, hechas para macOS y también sin dependencias: la
+ventana habla con AppKit por el runtime de Objective-C, el texto se dibuja con CoreText y
+cada pestaña es un pseudoterminal de Unix (`forkpty`). El emulador (`vt.rs`) y la lógica
+de las pestañas son los mismos que en Windows. Se desarrolla en la rama `port/mac-linux`
+y aún no hay release: de momento hay que [compilarla](#compilar). Probada en macOS 26 con
+Apple Silicon.
+
+![lucqa-term en macOS con cuatro pestañas: un agente trabajando, otro que espera una respuesta, otro que ya terminó y una shell con ls y el prompt "estelar"](docs/capturas/mac-terminal.png)
+
+Las pestañas van en la barra de título, junto a los botones de la ventana, con los mismos
+estados que en Windows: **azul** trabajando, **ámbar** te necesita y **verde** terminó sin
+que lo vieras.
+
+![Barra de pestañas en macOS: Backend trabajando (azul), Base de datos esperando una respuesta (ámbar), Tests terminado (verde)](docs/capturas/mac-estados.png)
+
+![Ficha de una pestaña en macOS: "Backend", "Trabajando · 28 s", 6 MB, 3 procesos, CPU y carpeta](docs/capturas/mac-ficha.png)
+
+| Menú `▾` con Opciones | Clic derecho en una pestaña |
+|---|---|
+| ![Menú de la terminal en macOS con Opciones y el submenú de la fuente desplegados](docs/capturas/mac-opciones.png) | ![Menú de una pestaña en macOS: nueva pestaña, cambiar nombre, procesos y cerrar](docs/capturas/mac-menu-pestana.png) |
+
+**Ya funciona:** la shell entera (en cualquier terminal de macOS) y, en `lucqa-term`,
+pestañas con el estado de su agente, ficha con memoria, procesos y CPU, cambiar el nombre,
+el menú de la pestaña, el `▾` con SSH (los servidores de `~/.ssh/config`) y *Opciones*
+(guardadas en `~/.lucqa_opciones`), colores de 24 bits, logos del prompt y separadores
+powerline, selección, copiar y pegar, rueda o trackpad, y el [modo de prueba](#pruebas-de-punta-a-punta).
+
+**Aún no:** buscar en lo que salió, `⌘`+clic en rutas y URLs, editar la orden con el
+ratón, pegar imágenes, restaurar la sesión, avisos del sistema, modo Quake, paquete
+`.app` e instalador. Linux vendrá después (la shell ya compila para él).
+
+Los atajos son los de macOS:
+
+| Acción                    | macOS                                    | Windows                         |
+|---------------------------|------------------------------------------|---------------------------------|
+| Nueva / cerrar pestaña    | `⌘T` / `⌘W`                              | `Ctrl+Shift+T` / `Ctrl+Shift+W` |
+| Cambiar de pestaña        | `Ctrl+Tab`, `⌘⇧]` / `⌘⇧[`, `⌘1`…`⌘9`     | `Ctrl+Tab` / `Ctrl+Shift+Tab`   |
+| Copiar / pegar            | `⌘C` / `⌘V`                              | `Ctrl+Shift+C` / `Ctrl+V`       |
+| Tamaño de letra           | `⌘+` (o `⌘=`), `⌘-`, `⌘0`                | `Ctrl` `+` / `-`, `Ctrl+0`      |
+| Opciones                  | `⌘,`                                     | `Ctrl+,`                        |
+
+`Opción` no hace de `Alt`/Meta: en teclados como el español escribe `@`, `#`, `|`, `[`…
+
 ## Requisitos
 
 - Windows 10 1809 o posterior (mejor Windows 11).
-- Para compilar (opcional): [Rust](https://rustup.rs) con la toolchain MSVC (la de por defecto en Windows).
+- macOS (en desarrollo): probado en macOS 26 con Apple Silicon; hay que compilarla.
+- Para compilar: [Rust](https://rustup.rs); en Windows, con la toolchain MSVC (la de por defecto).
 
 **Sin compilar:** descarga el zip de la última [release](https://github.com/KDONJS/lq-terminal/releases/latest),
 descomprímelo y ejecuta `pwsh -ExecutionPolicy Bypass -File .\instalar.ps1` dentro de esa carpeta.
@@ -70,6 +118,7 @@ Los `.exe` no están firmados: la primera vez Windows SmartScreen puede avisar
 
 ## Contenido
 
+- [macOS](#macos-en-desarrollo): capturas, qué funciona y atajos
 - [Compilar](#compilar) e [instalar](#instalar)
 - [La terminal](#la-terminal-lucqa-term): atajos, menús, opciones, agentes, modo Quake
 - [La shell](#la-shell-lucqa): editor, autocompletado, historial, scripts, IA, comandos tipo Linux, SSH, temas
@@ -83,7 +132,15 @@ cargo build --release
 .\target\release\lucqa.exe           # solo la shell, en la consola actual
 ```
 
-`lucqa-term.exe otro-programa` abre la terminal con otro programa (`pwsh`, `cmd`…).
+En macOS (rama `port/mac-linux`):
+
+```sh
+cargo build --release
+./target/release/lucqa-term          # la terminal con ventana
+./target/release/lucqa               # solo la shell, en la terminal actual
+```
+
+`lucqa-term otro-programa` abre la terminal con otro programa (`pwsh`, `cmd`, `zsh`…).
 
 ## Instalar
 
@@ -99,6 +156,10 @@ usuario (guarda el valor anterior en `path-anterior.txt`) y crea el acceso direc
 **lucqa** en el menú Inicio. `-Escritorio` pone otro en el escritorio y `-Quake` arranca la
 terminal desplegable (`Win+º`) al iniciar sesión. Para actualizar, vuelve a compilar y a
 ejecutar `instalar.ps1` con lucqa cerrado. Desinstalar no toca tu historial ni tu `.lucqarc`.
+
+En macOS todavía no hay instalador ni paquete `.app`: copia `lucqa` y `lucqa-term` de
+`target/release` a una carpeta de tu `PATH` (por ejemplo `~/.local/bin`). Tienen que ir
+juntos, porque `lucqa-term` busca `lucqa` a su lado.
 
 ## La terminal (`lucqa-term`)
 
@@ -511,7 +572,7 @@ Por defecto: {cyan}{cwd}{reset}{git} {code}{magenta}>{reset}
 `{git}` muestra la rama actual leyendo `.git/HEAD` directamente, sin lanzar `git`,
 así que no frena el prompt. `{code}` solo aparece si la última orden falló.
 
-## Arranque: `%USERPROFILE%\.lucqarc`
+## Arranque: `~/.lucqarc` (`%USERPROFILE%\.lucqarc` en Windows)
 
 ```sh
 alias ll=ls -l
@@ -524,12 +585,14 @@ EDITOR=notepad
 
 ```text
 src/main.rs        shell: argumentos y bucle interactivo
-src/term.rs        FFI con la consola: teclas en crudo, cursor, VT, Ctrl+C
+src/term.rs        lo común de la terminal (colores, teclas, columnas) y, por sistema:
+  term/windows.rs  FFI con la consola de Windows: teclas en crudo, cursor, VT, Ctrl+C
+  term/unix.rs     termios, ioctl y secuencias ANSI; teclas `ESC [ …` → las mismas que en Windows
 src/editor.rs      editor de línea: resaltado, sugerencias, Ctrl+R, historial, Tab
 src/jump.rs        `z`: carpetas por frecencia
 src/guard.rs       órdenes peligrosas y "¿quisiste decir…?" (también subórdenes: git stauts)
 src/script.rs      for/while/until/if de bash, test/[
-src/ai.rs          `?` y `??`: WinHTTP cargado al usarlo, Credential Manager, JSON mínimo
+src/ai.rs          `?` y `??`: WinHTTP y Credential Manager en Windows; curl y Llavero en macOS; JSON mínimo
 src/parse.rs       lexer (comillas, variables diferidas) y parser (pipelines, && || ;)
 src/shell.rs       estado, alias, `time`, `source`
 src/exec.rs        pipes, redirecciones, PATHEXT, comodines, apps GUI, reparto shell/Windows/cmd
@@ -537,7 +600,7 @@ src/builtins.rs    comandos internos
 src/unix.rs        grep, head, tail, wc, sort, uniq, find, tee, date…
 src/regex.rs       motor de expresiones regulares mínimo (para grep)
 src/arith.rs       aritmética de `set /a`
-src/procs.rs       ps y kill con la API Toolhelp
+src/procs.rs       ps y kill: API Toolhelp en Windows, `ps` y kill(2) en Unix
 src/complete.rs    autocompletado
 src/prompt.rs      prompt configurable, rama de git y tipo de remoto
 src/theme.rs       temas "estelar" (Starship) y "tundra" (Oh My Posh), detección de proyecto, modos de íconos
@@ -549,13 +612,19 @@ src/history.rs     historial persistente con carpeta y resultado, filtro de clav
 src/width.rs       ancho de caracteres (compartido con la terminal)
 
 src/bin/lucqa-term/
-  main.rs          ventana Win32, pestañas, modo Quake, búsqueda, pintado GDI con doble búfer
-  links.rs         Ctrl+clic: URLs y rutas con línea
-  taskbar.rs       progreso en la barra de tareas (ITaskbarList3, COM a mano)
+  main.rs          elige la versión de cada sistema
+  app.rs           Windows: ventana Win32, pestañas, modo Quake, búsqueda, pintado GDI con doble búfer
+  mac.rs           macOS: ventana AppKit por objc_msgSend, texto CoreText, barra de pestañas, ficha y menús
   vt.rs            emulador VT: UTF-8, CSI/OSC/SGR, rejilla, historial, pantalla alternativa
-  pty.rs           ConPTY: crea la pseudoconsola y lanza la shell
-  gdip.rs          GDI+: logos en color y separadores powerline con antialiasing
-  win.rs           declaraciones Win32
+  status.rs        estado del agente a partir del título, procesos y memoria (común)
+  opts.rs          Opciones y ~/.lucqa_opciones (común)
+  pty.rs           pseudoterminal: pty/windows.rs (ConPTY) y pty/unix.rs (forkpty)
+  agents.rs        Windows: procesos del Job Object, avisos y sesión
+  menu.rs          Windows: los menús `▾` y de pestaña, dibujados
+  links.rs         Windows: Ctrl+clic en URLs y rutas con línea
+  taskbar.rs       Windows: progreso en la barra de tareas (ITaskbarList3, COM a mano)
+  gdip.rs          Windows: GDI+ para logos en color y separadores powerline con antialiasing
+  win.rs           Windows: declaraciones Win32
 ```
 
 Decisiones para mantenerlo ligero:
@@ -576,8 +645,8 @@ Decisiones para mantenerlo ligero:
 
 ## Pruebas de punta a punta
 
-`lucqa-term --test teclas.txt salida.txt` lanza la shell en una pseudoconsola sin
-ventana y le envía las líneas del archivo como pulsaciones (`<TAB>`, `<ENTER>`,
+`lucqa-term --test teclas.txt salida.txt` lanza la shell en una pseudoconsola (en macOS,
+un pseudoterminal) sin ventana y le envía las líneas del archivo como pulsaciones (`<TAB>`, `<ENTER>`,
 `<UP>`, `<RIGHT>`, `<CTRL-R>`, `<CTRL-W>`, `<CTRL-C>`, `<CTRL-L>`, `<CTRL-D>`, `<ALT-E>`, `<ALT-.>`, `<CTRL-Z>`, `<CTRL-A>`, `<CTRL-X>`, `<S-LEFT>`, `<S-RIGHT>`,
 `<S-HOME>`, `<CS-LEFT>`,
 `<WAIT>`…). Cada tecla especial se envía aparte, como al teclear; una línea que empieza por
