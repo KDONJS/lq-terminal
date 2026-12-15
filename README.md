@@ -7,9 +7,16 @@
   Rust sin dependencias · ~5 MB de RAM · Win32 + GDI + ConPTY en Windows · AppKit + CoreText en macOS · en español
 </p>
 
+<p align="center">
+  <b>Descargar la <a href="https://github.com/KDONJS/lq-terminal/releases/tag/v0.2.0">v0.2.0</a>:</b>
+  <a href="https://github.com/KDONJS/lq-terminal/releases/download/v0.2.0/lucqa-v0.2.0-windows-x64.zip">Windows (x64)</a> ·
+  <a href="https://github.com/KDONJS/lq-terminal/releases/download/v0.2.0/lucqa-v0.2.0-macos-arm64.zip">macOS (Apple Silicon)</a> ·
+  <a href="#requisitos">cómo instalarla</a>
+</p>
+
 ![lucqa-term con cuatro pestañas: un agente trabajando, otro que espera una respuesta, otro que ya terminó y una shell con ls y el prompt "estelar"](docs/capturas/terminal.png)
 
-> **English:** lucqa is a lightweight shell and terminal for Windows (macOS in progress),
+> **English:** lucqa is a lightweight shell and terminal for Windows and macOS,
 > written in Rust with zero dependencies (~5 MB of RAM). Its tabs know what the AI coding agent inside them is
 > doing (working, waiting for you, done), show each tab's memory and processes, and reopen
 > your agents in their own conversations after a restart. The docs are in Spanish.
@@ -136,13 +143,14 @@ Los atajos son los de macOS:
 - macOS 11 o posterior (en desarrollo): probado en macOS 26 con Apple Silicon.
 - Para compilar: [Rust](https://rustup.rs); en Windows, con la toolchain MSVC (la de por defecto).
 
-**Sin compilar:** descarga el zip de la última [release](https://github.com/KDONJS/lq-terminal/releases/latest),
+**Sin compilar:** descarga el zip de la última [release](https://github.com/KDONJS/lq-terminal/releases/latest)
+(ahora la [v0.2.0](https://github.com/KDONJS/lq-terminal/releases/tag/v0.2.0): [`lucqa-v0.2.0-windows-x64.zip`](https://github.com/KDONJS/lq-terminal/releases/download/v0.2.0/lucqa-v0.2.0-windows-x64.zip)),
 descomprímelo y ejecuta `pwsh -ExecutionPolicy Bypass -File .\instalar.ps1` dentro de esa carpeta.
 Los `.exe` no están firmados: la primera vez Windows SmartScreen puede avisar
 (*Más información* → *Ejecutar de todas formas*).
 
 **Sin compilar, en macOS (Apple Silicon):** descarga `lucqa-vX.Y.Z-macos-arm64.zip` de la
-misma release, descomprímelo y ejecuta `sh instalar.sh` dentro de esa carpeta (en la
+misma release (en la v0.2.0, [`lucqa-v0.2.0-macos-arm64.zip`](https://github.com/KDONJS/lq-terminal/releases/download/v0.2.0/lucqa-v0.2.0-macos-arm64.zip)), descomprímelo y ejecuta `sh instalar.sh` dentro de esa carpeta (en la
 Terminal). Instala lo mismo que [desde el código](#instalar), sin compilar. El paquete no
 está firmado por Apple: ábrelo con `instalar.sh` (le quita la marca de «descargado de
 internet»), no con doble clic desde el zip, o macOS no lo dejará abrir.
