@@ -53,7 +53,8 @@ cp tools/instalar.sh tools/desinstalar.sh "$dir/"
 
 # Prueba de humo con los binarios del paquete, en una carpeta de usuario aparte (no toca
 # tu historial ni tu sesión): la shell sola y la terminal en modo de prueba.
-bin="$dir/lucqa-term.app/Contents/MacOS"
+# Ruta absoluta: la prueba de la terminal se ejecuta desde otra carpeta (cd "$tmp").
+bin="$(cd "$dir/lucqa-term.app/Contents/MacOS" && pwd)"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/home"
