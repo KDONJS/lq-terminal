@@ -1,8 +1,9 @@
 //! macOS: ventana con AppKit y texto con CoreText, hablando con el runtime de Objective-C
-//! a mano (`objc_msgSend`), sin crates. Una pestaña: la rejilla de `vt.rs`, teclado,
-//! rueda, selección con el ratón, copiar y pegar, y `--test` como en Windows.
-// ponytail: sin pestañas, menús de opciones, Quake, enlaces ni ficha de agentes todavía;
-// se portan desde `app.rs` cuando esta base esté probada.
+//! a mano (`objc_msgSend`), sin crates. Pestañas nativas de macOS (cada una, una ventana con
+//! su shell), la rejilla de `vt.rs`, teclado, rueda, selección con el ratón, copiar y pegar,
+//! y `--test` como en Windows.
+// ponytail: sin menús de opciones, Quake, enlaces ni ficha de agentes todavía; se portan
+// desde `app.rs` cuando esta base esté probada.
 
 use crate::glyphs::{icon_index, is_powerline};
 use crate::pty::Pty;
@@ -296,6 +297,16 @@ struct Shared {
     term: Mutex<Term>,
     pty: Pty,
     dirty: AtomicBool,
+    view: usize, // vista a avisar (retenida; 0 en el modo de prueba)
+}
+
+// La vista se suelta en el hilo principal, después de los avisos que el lector dejó en cola.
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if self.view != 0 {
+            unsafe { msg![(); self.view as Id, "performSelectorOnMainThread:withObject:waitUntilDone:", sel("release\0"); Sel, NIL; Id, false; bool] };
+        }
+    }
 }
 
 impl Shared {
@@ -329,8 +340,8 @@ fn prepare_env() {
 }
 
 /// Hilo lector: salida de la shell → emulador → aviso a la ventana (como mucho uno pendiente).
-/// `view`: la vista a avisar (0 en el modo de prueba).
-fn spawn_reader(sh: Arc<Shared>, view: usize) {
+fn spawn_reader(sh: Arc<Shared>) {
+    let view = sh.view;
     thread::spawn(move || {
         let mut buf = vec![0u8; 1 << 16];
         loop {
@@ -427,31 +438,49 @@ impl Fonts {
 
 type Pos = (usize, usize); // (línea absoluta, columna)
 
-struct App {
+/// Una pestaña: una ventana de macOS (las pestañas son las nativas: NSWindow tabbing) con
+/// su vista y su shell.
+struct Tab {
     sh: Arc<Shared>,
     win: Id,
-    fonts: Fonts,
     scroll: usize, // líneas subidas en el historial
     wheel: f64,    // desplazamiento acumulado del trackpad (en píxeles)
     sel: Option<(Pos, Pos)>,
     title: String,
+}
+
+/// Lo de toda la app: la fuente, los íconos y las pestañas (por la dirección de su vista).
+struct Ui {
+    fonts: Fonts,
     icons: HashMap<usize, Id>,
+    tabs: HashMap<usize, Tab>,
+    view_class: Id,
+    delegate: Id,
 }
 
 thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
 }
 
-fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|a| a.borrow_mut().as_mut().map(f))
+fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    UI.with(|u| u.borrow_mut().as_mut().map(f))
 }
 
-impl App {
+/// La pestaña de una vista, con las medidas de la celda (ancho, alto).
+fn with_tab<R>(view: Id, f: impl FnOnce(&mut Tab, (f64, f64)) -> R) -> Option<R> {
+    with_ui(|u| {
+        let cell = (u.fonts.cw, u.fonts.ch);
+        u.tabs.get_mut(&(view as usize)).map(|t| f(t, cell))
+    })
+    .flatten()
+}
+
+impl Tab {
     /// Celda bajo un punto de la vista (coordenadas con el origen arriba).
-    fn cell_at(&self, p: Point) -> Pos {
+    fn cell_at(&self, p: Point, (cw, ch): (f64, f64)) -> Pos {
         let t = self.sh.term();
-        let col = ((p.x - PAD) / self.fonts.cw).max(0.0) as usize;
-        let row = (((p.y - PAD) / self.fonts.ch).max(0.0) as usize).min(t.rows - 1);
+        let col = ((p.x - PAD) / cw).max(0.0) as usize;
+        let row = (((p.y - PAD) / ch).max(0.0) as usize).min(t.rows - 1);
         let top = t.scrollback.len() - self.scroll.min(t.scrollback.len());
         (top + row, col.min(t.cols))
     }
@@ -467,11 +496,12 @@ impl App {
         self.sh.pty.write(bytes);
     }
 
-    fn draw(&mut self, ctx: Id, bounds: Rect) {
+    fn draw(&mut self, ctx: Id, bounds: Rect, fonts: &mut Fonts, icons: &mut HashMap<usize, Id>) {
         self.sh.dirty.store(false, Ordering::Release);
-        let (cw, chh, asc) = (self.fonts.cw, self.fonts.ch, self.fonts.ascent);
+        let (cw, chh, asc) = (fonts.cw, fonts.ch, fonts.ascent);
         let fill = |c: u32, r: Rect| unsafe {
-            CGContextSetRGBFillColor(ctx, (c >> 16 & 0xFF) as f64 / 255.0, (c >> 8 & 0xFF) as f64 / 255.0, (c & 0xFF) as f64 / 255.0, 1.0);
+            let (r_, g, b) = rgbf(c);
+            CGContextSetRGBFillColor(ctx, r_, g, b, 1.0);
             CGContextFillRect(ctx, r);
         };
         fill(BG, bounds);
@@ -519,16 +549,17 @@ impl App {
                     fill(bg, rect(px.floor(), py, (cw * w).ceil(), chh));
                 }
                 if let Some(i) = icon_index(cell.ch) {
-                    let img = icon_image(&mut self.icons, i);
+                    let img = icon_image(icons, i);
                     unsafe { draw_icon(ctx, img, px, py, cw, chh) };
                 } else if is_powerline(cell.ch) {
                     unsafe { powerline(ctx, cell.ch, px, py, cw * w, chh, fg) };
                 } else if cell.ch != ' ' {
                     let style = (a.flags & BOLD != 0) as u8 | ((a.flags & ITALIC != 0) as u8) << 1;
-                    let (font, g) = self.fonts.glyph(cell.ch, style);
+                    let (font, g) = fonts.glyph(cell.ch, style);
                     if g != 0 {
                         unsafe {
-                            CGContextSetRGBFillColor(ctx, (fg >> 16 & 0xFF) as f64 / 255.0, (fg >> 8 & 0xFF) as f64 / 255.0, (fg & 0xFF) as f64 / 255.0, 1.0);
+                            let (r, gg, b) = rgbf(fg);
+                            CGContextSetRGBFillColor(ctx, r, gg, b, 1.0);
                             // Posición en el espacio de texto: la matriz (d = -1) voltea la y.
                             CTFontDrawGlyphs(font, &g, &Point { x: px, y: -(py + asc) }, 1, ctx);
                         }
@@ -557,6 +588,46 @@ impl App {
     }
 }
 
+/// Abre una pestaña nueva (una ventana con su shell) en `cwd`; aún sin mostrar.
+fn new_tab(argv: &[String], cwd: Option<&str>) -> Option<Id> {
+    let (view_class, delegate, cw, ch) = with_ui(|u| (u.view_class, u.delegate, u.fonts.cw, u.fonts.ch))?;
+    let (cols, rows) = (100usize, 30usize);
+    let pty = match Pty::spawn(argv, cols as u16, rows as u16, cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lucqa-term: no se pudo iniciar «{}»: {e}", argv.join(" "));
+            return None;
+        }
+    };
+    unsafe {
+        let (w, h) = (cols as f64 * cw + 2.0 * PAD, rows as f64 * ch + 2.0 * PAD);
+        let win = msg![Id; cls("NSWindow"), "alloc"];
+        // titulada, cerrable, minimizable, redimensionable; búfer con doble almacenamiento
+        let win = msg![Id; win, "initWithContentRect:styleMask:backing:defer:", rect(0.0, 0.0, w, h); Rect, 15usize; usize, 2usize; usize, false; bool];
+        let view = msg![Id; msg![Id; view_class, "alloc"], "initWithFrame:", rect(0.0, 0.0, w, h); Rect];
+        msg![(); win, "setContentView:", view; Id];
+        let (title, group) = (ns("lucqa"), ns("lucqa"));
+        msg![(); win, "setTitle:", title; Id];
+        msg![(); win, "setTabbingIdentifier:", group; Id]; // ⌘T y «Unir todas las ventanas»
+        release(title);
+        release(group);
+        msg![(); win, "setDelegate:", delegate; Id];
+        msg![bool; win, "makeFirstResponder:", view; Id];
+        // El hilo lector guarda la vista: se retiene hasta que él termina (Shared::drop).
+        msg![Id; view, "retain"];
+        let sh = Arc::new(Shared { term: Mutex::new(Term::new(cols, rows)), pty, dirty: AtomicBool::new(false), view: view as usize });
+        with_ui(|u| u.tabs.insert(view as usize, Tab { sh: sh.clone(), win, scroll: 0, wheel: 0.0, sel: None, title: String::new() }));
+        spawn_reader(sh);
+        Some(win)
+    }
+}
+
+/// Carpeta de la pestaña activa (la que la shell anunció por OSC 7 / 9;9).
+fn key_cwd() -> Option<String> {
+    let key = unsafe { msg![Id; msg![Id; cls("NSApplication"), "sharedApplication"], "keyWindow"] };
+    with_ui(|u| u.tabs.values().find(|t| t.win == key).and_then(|t| t.sh.term().cwd.clone())).flatten()
+}
+
 // ---------------------------------------------------------------- métodos de la vista
 
 extern "C" fn yes(_: Id, _: Sel) -> bool {
@@ -568,7 +639,11 @@ extern "C" fn draw_rect(this: Id, _: Sel, _dirty: Rect) {
         let gc = msg![Id; cls("NSGraphicsContext"), "currentContext"];
         let ctx = msg![Id; gc, "CGContext"];
         let bounds = msg![Rect; this, "bounds"];
-        with_app(|a| a.draw(ctx, bounds));
+        with_ui(|u| {
+            if let Some(t) = u.tabs.get_mut(&(this as usize)) {
+                t.draw(ctx, bounds, &mut u.fonts, &mut u.icons);
+            }
+        });
     }
 }
 
@@ -576,8 +651,11 @@ extern "C" fn dirty(this: Id, _: Sel) {
     unsafe { msg![(); this, "setNeedsDisplay:", true; bool] };
 }
 
-extern "C" fn shell_exit(_: Id, _: Sel) {
-    unsafe { msg![(); msg![Id; cls("NSApplication"), "sharedApplication"], "terminate:", NIL; Id] };
+/// La shell de una pestaña terminó: se cierra su pestaña (si sigue abierta).
+extern "C" fn shell_exit(this: Id, _: Sel) {
+    if let Some(win) = with_tab(this, |t, _| t.win) {
+        unsafe { msg![(); win, "close"] };
+    }
 }
 
 extern "C" fn key_down(this: Id, _: Sel, ev: Id) {
@@ -587,7 +665,7 @@ extern "C" fn key_down(this: Id, _: Sel, ev: Id) {
     }
     let (shift, opt, ctrl) = (flags & (1 << 17) != 0, flags & (1 << 19) != 0, flags & (1 << 18) != 0);
     let code = unsafe { msg![u16; ev, "keyCode"] };
-    let app_cursor = with_app(|a| a.sh.term().app_cursor).unwrap_or(false);
+    let app_cursor = with_tab(this, |t, _| t.sh.term().app_cursor).unwrap_or(false);
     let m = 1 + shift as u8 + 2 * opt as u8 + 4 * ctrl as u8;
     let arrow = |c: char| -> Vec<u8> {
         if m > 1 {
@@ -623,21 +701,20 @@ extern "C" fn key_down(this: Id, _: Sel, ev: Id) {
         _ => string(unsafe { msg![Id; ev, "characters"] }).into_bytes(),
     };
     if !bytes.is_empty() {
-        with_app(|a| a.send(&bytes));
+        with_tab(this, |t, _| t.send(&bytes));
         dirty(this, std::ptr::null());
     }
 }
 
 extern "C" fn scroll_wheel(this: Id, _: Sel, ev: Id) {
     let (dy, precise) = unsafe { (msg![f64; ev, "scrollingDeltaY"], msg![bool; ev, "hasPreciseScrollingDeltas"]) };
-    with_app(|a| {
-        let px = if precise { dy } else { dy * a.fonts.ch * 3.0 };
-        a.wheel += px;
-        let lines = (a.wheel / a.fonts.ch) as i64;
+    with_tab(this, |a, (_, ch)| {
+        a.wheel += if precise { dy } else { dy * ch * 3.0 };
+        let lines = (a.wheel / ch) as i64;
         if lines == 0 {
             return;
         }
-        a.wheel -= lines as f64 * a.fonts.ch;
+        a.wheel -= lines as f64 * ch;
         // Pantalla alternativa (less, vim…): la rueda son flechas para el programa.
         if a.sh.term().in_alt() {
             let key: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
@@ -655,27 +732,27 @@ fn mouse_cell(this: Id, ev: Id) -> Option<Pos> {
         let w = msg![Point; ev, "locationInWindow"];
         msg![Point; this, "convertPoint:fromView:", w; Point, NIL; Id]
     };
-    with_app(|a| a.cell_at(p))
+    with_tab(this, |t, cell| t.cell_at(p, cell))
 }
 
 extern "C" fn mouse_down(this: Id, _: Sel, ev: Id) {
     let c = mouse_cell(this, ev);
-    with_app(|a| a.sel = c.map(|c| (c, c)));
+    with_tab(this, |t, _| t.sel = c.map(|c| (c, c)));
     dirty(this, std::ptr::null());
 }
 
 extern "C" fn mouse_dragged(this: Id, _: Sel, ev: Id) {
     let c = mouse_cell(this, ev);
-    with_app(|a| {
-        if let (Some((s, _)), Some(c)) = (a.sel, c) {
-            a.sel = Some((s, c));
+    with_tab(this, |t, _| {
+        if let (Some((s, _)), Some(c)) = (t.sel, c) {
+            t.sel = Some((s, c));
         }
     });
     dirty(this, std::ptr::null());
 }
 
-extern "C" fn copy(_: Id, _: Sel, _sender: Id) {
-    let text = with_app(|a| a.selection().map(|(s, e)| a.sh.term().text_range(s, e).replace("\r\n", "\n"))).flatten();
+extern "C" fn copy(this: Id, _: Sel, _sender: Id) {
+    let text = with_tab(this, |t, _| t.selection().map(|(s, e)| t.sh.term().text_range(s, e).replace("\r\n", "\n"))).flatten();
     if let Some(text) = text {
         unsafe {
             let pb = msg![Id; cls("NSPasteboard"), "generalPasteboard"];
@@ -696,10 +773,10 @@ extern "C" fn paste(this: Id, _: Sel, _sender: Id) {
         return;
     }
     let text = text.replace("\r\n", "\r").replace('\n', "\r");
-    with_app(|a| {
-        let bracketed = a.sh.term().bracketed_paste;
+    with_tab(this, |t, _| {
+        let bracketed = t.sh.term().bracketed_paste;
         let data = if bracketed { format!("\x1b[200~{text}\x1b[201~") } else { text };
-        a.send(data.as_bytes());
+        t.send(data.as_bytes());
     });
     dirty(this, std::ptr::null());
 }
@@ -723,17 +800,63 @@ fn view_class() -> Id {
     }
 }
 
-/// Delegado de la app: al cerrar la ventana, se sale.
+// ---------------------------------------------------------------- delegado (app y ventanas)
+
+/// ⌘T o el «+» de la barra de pestañas: pestaña nueva en la carpeta de la activa.
+extern "C" fn new_window_for_tab(_: Id, _: Sel, _sender: Id) {
+    let cwd = key_cwd();
+    let Some(win) = new_tab(&shell_argv(&[]), cwd.as_deref()) else { return };
+    unsafe {
+        let key = msg![Id; msg![Id; cls("NSApplication"), "sharedApplication"], "keyWindow"];
+        if !key.is_null() {
+            msg![(); key, "addTabbedWindow:ordered:", win; Id, 1isize /* NSWindowAbove */; isize];
+        } else {
+            msg![(); win, "center"];
+        }
+        msg![(); win, "makeKeyAndOrderFront:", NIL; Id];
+    }
+}
+
+/// ⌘N: ventana nueva (con sus propias pestañas).
+extern "C" fn new_window(_: Id, _: Sel, _sender: Id) {
+    let cwd = key_cwd();
+    if let Some(win) = new_tab(&shell_argv(&[]), cwd.as_deref()) {
+        unsafe {
+            msg![(); win, "setTabbingMode:", 2isize /* sin pestañas al abrirla */; isize];
+            msg![(); win, "center"];
+            msg![(); win, "makeKeyAndOrderFront:", NIL; Id];
+            msg![(); win, "setTabbingMode:", 0isize; isize];
+        }
+    }
+}
+
+/// Se cierra una pestaña (⌘W, el botón o su shell terminó): se olvida y muere su shell.
+extern "C" fn window_will_close(_: Id, _: Sel, note: Id) {
+    let win = unsafe { msg![Id; note, "object"] };
+    let tab = with_ui(|u| {
+        let key = u.tabs.iter().find(|(_, t)| t.win == win).map(|(k, _)| *k)?;
+        u.tabs.remove(&key)
+    })
+    .flatten();
+    if let Some(t) = tab {
+        t.sh.pty.kill();
+    }
+}
+
 fn delegate() -> Id {
     unsafe {
         let c = objc_allocateClassPair(cls("NSObject"), b"LucqaDelegate\0".as_ptr(), 0);
         add_method(c, "applicationShouldTerminateAfterLastWindowClosed:", yes as *const c_void, "B@:@");
+        add_method(c, "newWindowForTab:", new_window_for_tab as *const c_void, "v@:@");
+        add_method(c, "lucqaNewWindow:", new_window as *const c_void, "v@:@");
+        add_method(c, "windowWillClose:", window_will_close as *const c_void, "v@:@");
         objc_registerClassPair(c);
         msg![Id; msg![Id; c, "alloc"], "init"]
     }
 }
 
-/// Menú mínimo: Salir (⌘Q), Cerrar (⌘W), Copiar (⌘C) y Pegar (⌘V).
+/// Menú: lucqa-term (Salir), Shell (pestaña, ventana, cerrar), Edición y Ventana (que
+/// macOS completa: pestaña siguiente/anterior, unir ventanas, sacar pestaña…).
 fn menu(app: Id) {
     unsafe {
         let item = |title: &str, action: &str, key: &str| {
@@ -753,13 +876,23 @@ fn menu(app: Id) {
             }
             let holder = msg![Id; msg![Id; cls("NSMenuItem"), "alloc"], "init"];
             msg![(); holder, "setSubmenu:", m; Id];
-            holder
+            (holder, m)
         };
         let bar = msg![Id; msg![Id; cls("NSMenu"), "alloc"], "init"];
-        msg![(); bar, "addItem:", submenu("lucqa-term", &[item("Salir de lucqa-term", "terminate:", "q")]); Id];
-        msg![(); bar, "addItem:", submenu("Shell", &[item("Cerrar ventana", "performClose:", "w")]); Id];
-        msg![(); bar, "addItem:", submenu("Edición", &[item("Copiar", "copy:", "c"), item("Pegar", "paste:", "v")]); Id];
+        let menus = [
+            submenu("lucqa-term", &[item("Salir de lucqa-term", "terminate:", "q")]),
+            submenu(
+                "Shell",
+                &[item("Nueva pestaña", "newWindowForTab:", "t"), item("Nueva ventana", "lucqaNewWindow:", "n"), item("Cerrar pestaña", "performClose:", "w")],
+            ),
+            submenu("Edición", &[item("Copiar", "copy:", "c"), item("Pegar", "paste:", "v")]),
+            submenu("Ventana", &[item("Minimizar", "performMiniaturize:", "m")]),
+        ];
+        for (holder, _) in &menus {
+            msg![(); bar, "addItem:", *holder; Id];
+        }
         msg![(); app, "setMainMenu:", bar; Id];
+        msg![(); app, "setWindowsMenu:", menus[3].1; Id];
     }
 }
 
@@ -774,37 +907,17 @@ pub fn main() {
     // Desde el Finder la carpeta actual es /: mejor empezar en la del usuario.
     let cwd = env::current_dir().ok().filter(|d| d.as_os_str() != "/").map(|d| d.display().to_string()).or_else(|| env::var("HOME").ok());
 
-    let fonts = Fonts::new();
-    let (cols, rows) = (100usize, 30usize);
-    let argv = shell_argv(&args);
-    let pty = match Pty::spawn(&argv, cols as u16, rows as u16, cwd.as_deref()) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("lucqa-term: no se pudo iniciar «{}»: {e}", argv.join(" "));
-            process::exit(1);
-        }
-    };
-    let sh = Arc::new(Shared { term: Mutex::new(Term::new(cols, rows)), pty, dirty: AtomicBool::new(false) });
-
     unsafe {
         let app = msg![Id; cls("NSApplication"), "sharedApplication"];
         msg![bool; app, "setActivationPolicy:", 0isize; isize]; // app normal: Dock y menú
-        msg![(); app, "setDelegate:", delegate(); Id];
+        let delegate = delegate();
+        msg![(); app, "setDelegate:", delegate; Id];
         menu(app);
+        UI.with(|u| *u.borrow_mut() = Some(Ui { fonts: Fonts::new(), icons: HashMap::new(), tabs: HashMap::new(), view_class: view_class(), delegate }));
 
-        let (w, h) = (cols as f64 * fonts.cw + 2.0 * PAD, rows as f64 * fonts.ch + 2.0 * PAD);
-        let win = msg![Id; cls("NSWindow"), "alloc"];
-        // titulada, cerrable, minimizable, redimensionable; búfer con doble almacenamiento
-        let win = msg![Id; win, "initWithContentRect:styleMask:backing:defer:", rect(0.0, 0.0, w, h); Rect, 15usize; usize, 2usize; usize, false; bool];
-        let view = msg![Id; msg![Id; view_class(), "alloc"], "initWithFrame:", rect(0.0, 0.0, w, h); Rect];
-        msg![(); win, "setContentView:", view; Id];
-        msg![(); win, "setTitle:", ns("lucqa"); Id];
+        let Some(win) = new_tab(&shell_argv(&args), cwd.as_deref()) else { process::exit(1) };
         msg![(); win, "center"];
-        msg![bool; win, "makeFirstResponder:", view; Id];
         msg![(); win, "makeKeyAndOrderFront:", NIL; Id];
-
-        APP.with(|a| *a.borrow_mut() = Some(App { sh: sh.clone(), win, fonts, scroll: 0, wheel: 0.0, sel: None, title: String::new(), icons: HashMap::new() }));
-        spawn_reader(sh, view as usize);
         msg![(); app, "activateIgnoringOtherApps:", true; bool];
         msg![(); app, "run"];
     }
@@ -824,8 +937,8 @@ fn test_mode(args: &[String]) {
             return;
         }
     };
-    let sh = Arc::new(Shared { term: Mutex::new(Term::new(80, 24)), pty, dirty: AtomicBool::new(false) });
-    spawn_reader(sh.clone(), 0);
+    let sh = Arc::new(Shared { term: Mutex::new(Term::new(80, 24)), pty, dirty: AtomicBool::new(false), view: 0 });
+    spawn_reader(sh.clone());
     thread::sleep(Duration::from_millis(1200));
     let mut events = Vec::new();
     let mut collect = |t: &mut Term| {
