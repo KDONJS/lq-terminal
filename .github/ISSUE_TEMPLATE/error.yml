@@ -1,0 +1,40 @@
+name: Algo no funciona
+description: Un error de la terminal (lucqa-term) o de la shell (lucqa)
+labels: [error]
+body:
+  - type: textarea
+    id: que
+    attributes:
+      label: Qué pasó
+      description: Qué hiciste, qué esperabas y qué pasó en cambio. Una captura ayuda mucho.
+    validations:
+      required: true
+  - type: textarea
+    id: pasos
+    attributes:
+      label: Cómo repetirlo
+      placeholder: |
+        1. Abrir lucqa-term
+        2. ...
+  - type: dropdown
+    id: donde
+    attributes:
+      label: Dónde
+      options:
+        - La terminal (lucqa-term)
+        - El modo Quake (lucqa-term --quake)
+        - La shell (lucqa) en otra consola
+        - No lo sé
+  - type: input
+    id: windows
+    attributes:
+      label: Versión de Windows
+      placeholder: "Windows 11 24H2 (winver)"
+    validations:
+      required: true
+  - type: textarea
+    id: evento
+    attributes:
+      label: Si la terminal se cerró de golpe
+      description: El evento del Visor de eventos → Registros de Windows → Aplicación (Id 1000, lucqa-term.exe).
+      render: text

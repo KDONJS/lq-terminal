@@ -1,0 +1,16 @@
+name: Una idea
+description: Algo que le falta a lucqa o que podría hacer mejor
+labels: [idea]
+body:
+  - type: textarea
+    id: problema
+    attributes:
+      label: Qué te gustaría hacer
+      description: Cuéntalo como lo usarías en tu día a día; el porqué importa más que el cómo.
+    validations:
+      required: true
+  - type: textarea
+    id: ahora
+    attributes:
+      label: Cómo lo resuelves ahora
+      description: Otra terminal, un script, un paso a mano…

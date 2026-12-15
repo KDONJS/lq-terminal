@@ -1,0 +1,3 @@
+# CRT estático: un único .exe que no necesita vcruntime140.dll instalado.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

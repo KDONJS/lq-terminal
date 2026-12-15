@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- archivo de bloqueo (Cargo.lock, package-lock.json...) -->
+  <path d="M20 28v-8a12 12 0 0 1 24 0v8h-6v-8a6 6 0 0 0-12 0v8z" fill="#aab4c4"/>
+  <rect x="12" y="28" width="40" height="30" rx="5" fill="#f2c14e"/>
+  <circle cx="32" cy="40" r="4.5" fill="#6b4f12"/>
+  <path d="M30 42h4l1 8h-6z" fill="#6b4f12"/>
+</svg>

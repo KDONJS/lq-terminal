@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="820" viewBox="210 214 822 822">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#d9b8fa"/><stop offset=".48" stop-color="#a16af5"/><stop offset="1" stop-color="#6818f4"/></linearGradient>
+    <linearGradient id="ear" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#d3a9fa"/><stop offset="1" stop-color="#823cf4"/></linearGradient>
+  </defs>
+  <rect x="210" y="214" width="822" height="822" rx="198" fill="url(#background)"/>
+  <path fill="#080609" d="M345 755 V570 C345 481 356 398 410 398 C448 398 499 454 563 514 C580 530 595 536 620 536 C645 536 660 530 677 514 C741 454 799 398 836 398 C885 398 895 481 895 570 V755 C895 818 857 854 800 854 H440 C383 854 345 818 345 755Z"/>
+  <path fill="url(#ear)" d="M712 550 C747 510 793 466 814 466 C839 466 845 520 845 595 C819 546 790 514 712 550Z"/>
+  <path fill="#fff" d="M447 710 C449 688 478 663 510 663 C542 663 568 686 570 710 Q571 723 558 716 Q510 689 459 716 Q446 722 447 710Z M673 710 C675 688 703 663 734 663 C766 663 792 686 794 710 Q795 723 782 716 Q734 689 685 716 Q672 722 673 710Z"/>
+</svg>

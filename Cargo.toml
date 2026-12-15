@@ -1,0 +1,17 @@
+[package]
+name = "lucqa"
+version = "0.1.0"
+edition = "2021"
+description = "Shell y terminal ligeras para Windows, pensadas para trabajar con agentes de IA; sin dependencias"
+repository = "https://github.com/KDONJS/lq-terminal"
+readme = "README.md"
+
+[dependencies]
+# Ninguna a propósito: solo std + unas pocas llamadas a kernel32.
+
+[profile.release]
+opt-level = "z"     # optimiza por tamaño
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

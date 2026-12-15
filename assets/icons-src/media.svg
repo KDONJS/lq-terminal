@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- audio / vídeo -->
+  <rect x="5" y="10" width="54" height="44" rx="8" fill="#ef6f6c"/>
+  <path d="M26 21v22l18-11z" fill="#ffffff"/>
+</svg>

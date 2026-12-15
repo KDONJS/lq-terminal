@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- archivo genérico -->
+  <path d="M14 4h24l14 14v38a4 4 0 0 1-4 4H14a4 4 0 0 1-4-4V8a4 4 0 0 1 4-4z" fill="#a9b4cc"/>
+  <path d="M38 4v10a4 4 0 0 0 4 4h10z" fill="#e3e8f2"/>
+</svg>

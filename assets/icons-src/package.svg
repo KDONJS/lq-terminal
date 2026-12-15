@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- caja de cartón: el "📦" de Starship -->
+  <path d="M32 4 58 16v32L32 60 6 48V16z" fill="#c98a4b"/>
+  <path d="M32 4 58 16 32 28 6 16z" fill="#e8b277"/>
+  <path d="M32 28v32L6 48V16z" fill="#b0743a"/>
+  <path d="M19 10l26 12v9l-6 3v-9L13 13z" fill="#f4dcb6"/>
+</svg>
