@@ -593,8 +593,20 @@ hay plantillas para cada caso. Si es un error de la terminal, ayuda mucho saber 
 de Windows, cómo la abriste (`lucqa-term`, `--quake`, con otra shell) y, si se cerró de
 golpe, el evento del Visor de eventos (Registro de aplicaciones, Id 1000, `lucqa-term.exe`).
 
+Los cambios entran a `master` solo con un *pull request*. Al enviar uno, aceptas que tu aporte
+se publique bajo la misma licencia del proyecto (GPL-3.0-or-later).
+
 ## Licencia
 
-Por ahora el proyecto **no tiene licencia**: el código se puede leer y probar, pero el autor
-conserva todos los derechos sobre él.
+Copyright (C) 2026 Yorlin Quispe
 
+lucqa es software libre bajo la [GNU General Public License v3.0 o posterior](LICENSE)
+(GPL-3.0-or-later). En resumen:
+
+- Puedes **usarlo, estudiarlo, modificarlo y redistribuirlo**, también con fines comerciales.
+- Si **distribuyes** lucqa o una versión modificada (por ejemplo, compartiendo el `.exe`), tienes
+  que publicar su código fuente completo bajo esta misma licencia, mantener el aviso de
+  copyright e indicar qué cambiaste.
+- No hay garantía de ningún tipo.
+
+El texto completo, que es el que vale legalmente, está en [LICENSE](LICENSE).
