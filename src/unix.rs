@@ -262,7 +262,7 @@ fn walk_files(dir: &Path, out: &mut Vec<String>) {
 
 fn display(p: &Path) -> String {
     let s = p.display().to_string();
-    s.strip_prefix(".\\").map(String::from).unwrap_or(s)
+    s.strip_prefix(".\\").or_else(|| s.strip_prefix("./")).map(String::from).unwrap_or(s)
 }
 
 // ---------------------------------------------------------------- head / tail

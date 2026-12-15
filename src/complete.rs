@@ -56,7 +56,7 @@ pub fn complete(sh: &Shell, before: &str) -> (String, Vec<String>) {
         let tail: String = lcp.chars().skip(raw.chars().count()).collect();
         format!("{raw}{tail}")
     };
-    let is_dir = rep.ends_with('\\') || rep.ends_with(':'); // `servidor:` sigue con su ruta
+    let is_dir = rep.ends_with(['\\', '/']) || rep.ends_with(':'); // `servidor:` sigue con su ruta
     let needs_quote = quoted || rep.contains(' ');
     let mut new_tok = if needs_quote { format!("\"{rep}") } else { rep };
     if single {
@@ -417,11 +417,12 @@ fn paths(raw: &str, dirs_only: bool) -> Vec<(String, String)> {
             if !matches(&name, prefix) || (name.starts_with('.') && !prefix.starts_with('.')) {
                 return None;
             }
-            let dir = e.metadata().is_ok_and(|m| m.is_dir());
+            // sigue enlaces: un enlace a carpeta se completa como carpeta
+            let dir = e.path().is_dir();
             if dirs_only && !dir {
                 return None;
             }
-            let slash = if dir { "\\" } else { "" };
+            let slash = if dir { std::path::MAIN_SEPARATOR_STR } else { "" };
             Some((format!("{dir_part}{name}{slash}"), format!("{name}{slash}")))
         })
         .collect();

@@ -7,7 +7,13 @@ use crate::shell::Shell;
 /// devuelve el motivo para pedir confirmación.
 pub fn danger(line: &str) -> Option<String> {
     for seg in line.split(['|', ';', '&']) {
-        let words: Vec<String> = seg.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect();
+        let mut words: Vec<String> = seg.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect();
+        // `sudo rm …` / `doas rm …`: se mira la orden de detrás (y se saltan sus opciones).
+        // ponytail: opciones con valor (`sudo -u root rm`) no se saltan; basta para el caso común.
+        if words.first().is_some_and(|w| w == "sudo" || w == "doas") {
+            let skip = 1 + words[1..].iter().take_while(|w| w.starts_with('-')).count();
+            words.drain(..skip.min(words.len()));
+        }
         let Some(cmd) = words.first().map(|w| w.trim_start_matches('@').to_lowercase()) else { continue };
         let cmd = cmd.trim_end_matches(".exe").to_string();
         let args = &words[1..];
@@ -56,13 +62,23 @@ fn vital(t: &str) -> Option<String> {
         return Some("tu carpeta de usuario".into());
     }
     let home = crate::parse::home().to_lowercase();
-    let home = home.trim_end_matches('\\');
-    let norm = lower.replace('/', "\\");
-    if norm == home || norm == "c:\\users" {
-        return Some("tu carpeta de usuario".into());
-    }
-    if norm == "c:\\windows" || norm == "%windir%" || norm == "%systemroot%" || norm == "c:\\program files" {
-        return Some(format!("{t} (sistema)"));
+    let home = home.trim_end_matches(['\\', '/']);
+    if cfg!(windows) {
+        let norm = lower.replace('/', "\\");
+        if norm == home || norm == "c:\\users" {
+            return Some("tu carpeta de usuario".into());
+        }
+        if norm == "c:\\windows" || norm == "%windir%" || norm == "%systemroot%" || norm == "c:\\program files" {
+            return Some(format!("{t} (sistema)"));
+        }
+    } else {
+        if lower == home || lower == "/users" || lower == "/home" {
+            return Some("tu carpeta de usuario".into());
+        }
+        let sys = ["/system", "/library", "/applications", "/usr", "/etc", "/bin", "/sbin", "/var", "/private", "/opt", "/boot"];
+        if sys.contains(&lower.as_str()) {
+            return Some(format!("{t} (sistema)"));
+        }
     }
     None
 }
@@ -158,6 +174,17 @@ mod tests {
         assert!(danger("rm -rf ./node_modules").is_none());
         assert!(danger("rm archivo.txt").is_none());
         assert!(danger("ls /").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangerous_unix() {
+        let home = crate::parse::home();
+        assert!(danger(&format!("rm -rf {home}/")).is_some());
+        assert!(danger("rm -rf /usr").is_some());
+        assert!(danger("sudo rm -rf /etc/").is_some());
+        assert!(danger("rm -rf /System").is_some());
+        assert!(danger("rm -rf /usr/local/tmp-cosa").is_none());
     }
 
     #[test]

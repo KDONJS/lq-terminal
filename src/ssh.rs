@@ -3,11 +3,11 @@
 //! nada. Lo comparten la shell (Tab, título, reconectar) y la terminal (menú SSH).
 
 use std::path::{Path, PathBuf};
-use std::{env, fs};
+use std::fs;
 
-/// `%USERPROFILE%\.ssh`
+/// `~/.ssh` (en Windows `%USERPROFILE%\.ssh`)
 pub fn dir() -> PathBuf {
-    PathBuf::from(env::var("USERPROFILE").unwrap_or_default()).join(".ssh")
+    PathBuf::from(crate::parse::home()).join(".ssh")
 }
 
 /// Servidores con nombre de `~/.ssh/config`, en el orden del archivo (sin comodines).
@@ -71,7 +71,7 @@ fn read_config(path: &Path, v: &mut Vec<String>, depth: u8) {
 /// `Include` admite `~`, rutas relativas a `~/.ssh` y comodines en el nombre del archivo.
 fn expand_include(pat: &str) -> Vec<PathBuf> {
     let pat = match pat.strip_prefix('~') {
-        Some(r) => format!("{}{r}", env::var("USERPROFILE").unwrap_or_default()),
+        Some(r) => format!("{}{r}", crate::parse::home()),
         None => pat.to_string(),
     };
     let p = PathBuf::from(&pat);

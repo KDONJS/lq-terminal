@@ -655,7 +655,7 @@ fn show(v: &[Ent], long: bool, one: bool, t: &mut Io) {
     let cell = |e: &Ent| {
         let mut n = e.name.clone();
         if e.dir() {
-            n.push('\\');
+            n.push(std::path::MAIN_SEPARATOR);
         }
         let icon = icons.as_ref().map(|i| i.get(&e.name, e.dir())).unwrap_or_default();
         let w = icon.chars().count() + n.chars().count();
@@ -902,7 +902,7 @@ fn du(a: &[String], t: &mut Io) -> R {
         for (n, name, dir) in &v {
             let fill = (n * 20).div_ceil(top) as usize;
             let bar = format!("{}{}", "█".repeat(fill.min(20)), "░".repeat(20 - fill.min(20)));
-            let shown = if *dir { format!("{name}\\") } else { name.clone() };
+            let shown = if *dir { format!("{name}{}", std::path::MAIN_SEPARATOR) } else { name.clone() };
             let name = sgr(if *dir { "1;34" } else { "" }, &shown, color);
             wl(t, &format!("{:>8}  {}  {name}", human(*n), sgr("36", &bar, color)));
         }
