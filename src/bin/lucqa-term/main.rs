@@ -11,6 +11,7 @@
 #[path = "../../glyphs.rs"]
 mod glyphs;
 mod pty;
+mod session;
 mod status;
 mod vt;
 #[path = "../../width.rs"]
@@ -22,7 +23,6 @@ mod agents;
 mod app;
 #[cfg(windows)]
 mod gdip;
-#[cfg(windows)]
 mod links;
 #[cfg(windows)]
 mod menu;

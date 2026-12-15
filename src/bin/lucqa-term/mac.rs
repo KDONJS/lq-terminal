@@ -28,6 +28,8 @@ const TAB_DIM: u32 = 0x7A82A8;
 const TAB_HOVER: u32 = 0x2A2D42; // fondo al pasar el ratón por la barra
 const TAB_BG: u32 = 0x1F2030;
 const LINK: u32 = 0x7AA2F7;
+const HIT_BG: u32 = 0x5A4520; // resultados de la búsqueda
+const HIT_CUR: u32 = 0xE0AF68; // el resultado actual
 /// Largo máximo del nombre de una pestaña.
 const RENAME_MAX: usize = 60;
 // ponytail: copia de la tabla de app.rs; moverla a un módulo común cuando haya un tercer uso.
@@ -130,6 +132,7 @@ extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
     static NSPasteboardTypeString: Id;
+    static NSPasteboardTypeFileURL: Id;
 }
 
 #[link(name = "CoreText", kind = "framework")]
@@ -158,6 +161,7 @@ extern "C" {
     fn CGContextSetRGBStrokeColor(c: Id, r: f64, g: f64, b: f64, a: f64);
     fn CGContextFillRect(c: Id, r: Rect);
     fn CGContextFillEllipseInRect(c: Id, r: Rect);
+    fn CGContextStrokeRect(c: Id, r: Rect);
     fn CGContextAddArcToPoint(c: Id, x1: f64, y1: f64, x2: f64, y2: f64, r: f64);
     fn CGContextSetTextPosition(c: Id, x: f64, y: f64);
     fn CGContextClipToRect(c: Id, r: Rect);
@@ -359,6 +363,19 @@ fn prepare_env() {
     env::set_var("COLORTERM", "truecolor");
     env::set_var("TERM_PROGRAM", "lucqa-term");
     env::set_var("LUCQA_TERM", env!("CARGO_PKG_VERSION"));
+    // Abierta desde el Finder, el Dock o al iniciar sesión (su padre es launchd), el PATH es
+    // el mínimo del sistema: sin Homebrew, cargo… Se toma el de la shell de inicio de sesión
+    // del usuario, como hace Terminal.app (y VS Code).
+    extern "C" {
+        fn getppid() -> i32;
+    }
+    if unsafe { getppid() } == 1 {
+        let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let out = std::process::Command::new(&shell).args(["-l", "-c", "printf %s \"$PATH\""]).stdin(std::process::Stdio::null()).output();
+        if let Some(p) = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|p| !p.is_empty()) {
+            env::set_var("PATH", p);
+        }
+    }
     // Abierta desde el Finder no hay idioma: sin él, las tildes salen mal en muchos programas.
     if env::var_os("LANG").is_none() && env::var_os("LC_ALL").is_none() && env::var_os("LC_CTYPE").is_none() {
         env::set_var("LC_CTYPE", "UTF-8");
@@ -478,7 +495,7 @@ impl Fonts {
 
 // ---------------------------------------------------------------- pestañas
 
-type Pos = (usize, usize); // (línea absoluta, columna)
+type Pos = (u64, usize); // (línea absoluta, con las que ya salieron del historial; columna)
 
 /// Una pestaña: su shell y lo que se sabe de ella (como `Tab` en app.rs).
 struct Tab {
@@ -498,6 +515,9 @@ struct Tab {
     unseen: bool,     // terminó o pidió algo sin que se estuviera mirando
     name: Option<String>, // nombre puesto a mano (manda sobre el título del programa)
     stats: Option<Stats>, // memoria y CPU de sus procesos (mientras se ve su ficha)
+    tell: Option<(&'static str, String)>, // aviso pendiente: (qué pasó, texto)
+    attention: bool, // sonó la campana sin agente (una orden larga terminó)
+    left_check: Option<Instant>, // el agente salió: mirar luego si quedaron procesos vivos
 }
 
 const BUSY_DELAY: Duration = Duration::from_millis(1500);
@@ -522,6 +542,9 @@ impl Tab {
             unseen: false,
             name: None,
             stats: None,
+            tell: None,
+            attention: false,
+            left_check: None,
         }
     }
 
@@ -569,6 +592,7 @@ impl Tab {
                 if self.agent != Agent::No {
                     self.agent = Agent::No; // el agente salió
                     self.unseen = false;
+                    self.left_check = Some(Instant::now());
                 }
             } else if !self.glyph.is_empty() && g != self.glyph {
                 self.flips = if self.anim_at.elapsed() < IDLE_AFTER { self.flips.saturating_add(1) } else { 1 };
@@ -588,6 +612,11 @@ impl Tab {
             self.since = Instant::now();
             self.unseen = !looking;
             changed = true;
+            if !looking {
+                self.tell = Some(("te necesita", notify.clone().unwrap_or_else(|| "Pide permiso o una respuesta.".into())));
+            }
+        } else if bell {
+            self.attention = true;
         }
         if cwd.is_some() {
             self.cwd = cwd;
@@ -608,6 +637,9 @@ impl Tab {
             self.since = Instant::now();
             self.flips = 0;
             self.unseen = !looking;
+            if self.unseen {
+                self.tell = Some(("terminó", String::new()));
+            }
             return true;
         }
         // «ocupado» se enseña pasado un momento (las órdenes cortas no parpadean)
@@ -664,6 +696,7 @@ enum BarHit {
 
 /// Geometría de la barra (como `Bar` en app.rs).
 struct Bar {
+    tab0: f64,
     tab_w: f64,
     n: usize,
     plus: Rect,
@@ -672,7 +705,7 @@ struct Bar {
 
 impl Bar {
     fn tab(&self, i: usize) -> Rect {
-        rect(TAB0 + i as f64 * self.tab_w, TAB_TOP, self.tab_w, BAR_H - TAB_TOP)
+        rect(self.tab0 + i as f64 * self.tab_w, TAB_TOP, self.tab_w, BAR_H - TAB_TOP)
     }
 
     /// La × de una pestaña.
@@ -710,6 +743,25 @@ struct Ui {
     rename: Option<Rename>,
     pt: f64, // tamaño de letra ahora (⌘+ y ⌘- lo cambian hasta cerrar)
     selecting: bool, // el clic empezó en el texto: arrastrar elige
+    mouse_btn: Option<u8>, // botón pulsado que se está contando al programa (vim, htop…)
+    drag_tab: Option<usize>, // pestaña que se está arrastrando
+    link: Option<(u64, usize, usize)>, // enlace bajo el ratón con ⌘ pulsada (línea, desde, hasta)
+    find: Option<Find>,
+    zoom: f64, // pellizco acumulado en el trackpad
+    tab0: f64, // donde empiezan las pestañas (a la derecha de los botones de la ventana)
+    quake: bool,
+    pending: Option<usize>, // pestaña (id) que avisó: se va a ella al volver a la app
+    badge: String,          // lo que dice ahora la insignia del Dock
+    session_saved: bool,    // ya se guardó al salir: no se vuelve a tocar
+    session_sig: String,    // huella de la última sesión guardada
+    session_at: Instant,    // cuándo se miró por última vez
+}
+
+/// Búsqueda en lo que salió (⌘F).
+struct Find {
+    query: String,
+    hits: Vec<(u64, usize, usize)>, // (línea absoluta, columna inicial, final)
+    cur: usize,
 }
 
 /// El tamaño de letra de las opciones (LUCQA_FONT_SIZE) o el de siempre.
@@ -770,10 +822,11 @@ impl Ui {
     fn bar(&self) -> Bar {
         let n = self.tabs.len().max(1);
         let w = self.bounds().s.w;
-        let tab_w = ((w - TAB0 - 76.0) / n as f64).clamp(40.0, 240.0);
-        let plus = rect(TAB0 + n as f64 * tab_w + 4.0, TAB_MID - 14.0, 28.0, 28.0);
+        let tab0 = self.tab0;
+        let tab_w = ((w - tab0 - 76.0) / n as f64).clamp(40.0, 240.0);
+        let plus = rect(tab0 + n as f64 * tab_w + 4.0, TAB_MID - 14.0, 28.0, 28.0);
         let menu = rect(plus.o.x + 32.0, plus.o.y, 28.0, 28.0);
-        Bar { tab_w, n, plus, menu }
+        Bar { tab0, tab_w, n, plus, menu }
     }
 
     fn redraw(&self) {
@@ -896,8 +949,10 @@ impl Ui {
         t.sh.pty.kill();
         if self.tabs.is_empty() {
             // En la siguiente vuelta del bucle: cerrarla avisa (windowWillClose:) y eso
-            // necesita el estado, que ahora está en uso.
-            unsafe { msg![(); self.win, "performSelector:withObject:afterDelay:", sel("close\0"); Sel, NIL; Id, 0.0f64; f64] };
+            // necesita el estado, que ahora está en uso. En el modo Quake, cerrar no saca de
+            // la app (ver `quit_when_closed`): se sale.
+            let (target, action) = if self.quake { (unsafe { msg![Id; cls("NSApplication"), "sharedApplication"] }, "terminate:\0") } else { (self.win, "close\0") };
+            unsafe { msg![(); target, "performSelector:withObject:afterDelay:", sel(action); Sel, NIL; Id, 0.0f64; f64] };
             return;
         }
         if self.active > i || self.active >= self.tabs.len() {
@@ -1081,10 +1136,261 @@ impl Ui {
     fn cell_at(&self, p: Point) -> Pos {
         let tab = &self.tabs[self.active];
         let t = tab.sh.term();
-        let col = ((p.x - PAD) / self.fonts.cw).max(0.0) as usize;
+        // Al borde más cercano (como en Windows): elegir desde la mitad de una letra la incluye.
+        let col = ((p.x - PAD + self.fonts.cw / 2.0) / self.fonts.cw).max(0.0) as usize;
         let row = (((p.y - BAR_H - PAD) / self.fonts.ch).max(0.0) as usize).min(t.rows - 1);
         let top = t.scrollback.len() - tab.scroll.min(t.scrollback.len());
-        (top + row, col.min(t.cols))
+        (t.sb_base + (top + row) as u64, col.min(t.cols))
+    }
+
+    /// La celda bajo el punto (columna y fila de la pantalla, desde 0), o None fuera del texto.
+    fn screen_cell(&self, p: Point) -> Option<(usize, usize)> {
+        let t = self.tabs[self.active].sh.term();
+        let (x, y) = (p.x - PAD, p.y - BAR_H - PAD);
+        (x >= 0.0 && y >= 0.0).then(|| (((x / self.fonts.cw) as usize).min(t.cols - 1), ((y / self.fonts.ch) as usize).min(t.rows - 1)))
+    }
+
+    /// Palabra bajo una celda, como selección. Cuentan como parte de la palabra los
+    /// caracteres de las rutas y direcciones (/ \ . : - _ ~ @ % + = #), como en Windows.
+    fn word_at(&self, p: Pos) -> Option<(Pos, Pos)> {
+        let t = self.tabs[self.active].sh.term();
+        let row = t.line(p.0.checked_sub(t.sb_base)? as usize)?;
+        let is_word = |i: usize| row.get(i).is_some_and(|c| c.ch.is_alphanumeric() || "\\/.:-_~@%+=#".contains(c.ch));
+        let mut a = p.1.min(row.len().saturating_sub(1));
+        if !is_word(a) {
+            return None;
+        }
+        let mut b = a;
+        while a > 0 && is_word(a - 1) {
+            a -= 1;
+        }
+        while is_word(b + 1) {
+            b += 1;
+        }
+        // un punto o dos puntos al final suelen ser puntuación, no parte de la ruta
+        while b > a && matches!(row[b].ch, '.' | ':' | ',') {
+            b -= 1;
+        }
+        Some(((p.0, a), (p.0, b + 1)))
+    }
+
+    /// Si la selección del ratón (o un clic) cae en la orden que se está escribiendo, pasa
+    /// al editor de la shell (OSC 133;L): allí se borra, se reemplaza o se corta como en un
+    /// editor de texto. Un clic solo coloca el cursor.
+    fn sel_to_editor(&mut self) {
+        let Some((a, b)) = self.tabs[self.active].sel else { return };
+        let keys = self.tabs[self.active].sh.term().edit_keys(a, b);
+        if let Some(keys) = keys {
+            self.tab().send(keys.as_bytes()); // también quita la selección de la terminal
+            self.redraw();
+        }
+    }
+
+    /// Enlace bajo el punto: (línea absoluta, (desde, hasta), enlace). Primero el que puso
+    /// el programa (OSC 8); si no, lo que parezca una URL o una ruta que existe.
+    fn link_at(&self, p: Point) -> Option<(u64, (usize, usize), crate::links::Link)> {
+        let (col, row) = self.screen_cell(p)?;
+        let tab = &self.tabs[self.active];
+        let t = tab.sh.term();
+        let li = t.scrollback.len() - tab.scroll.min(t.scrollback.len()) + row;
+        let cells = t.line(li)?;
+        if let Some(id) = cells.get(col).map(|c| c.link).filter(|&id| id != 0) {
+            let a = (0..col).rev().take_while(|&i| cells[i].link == id).last().unwrap_or(col);
+            let b = (col..cells.len()).take_while(|&i| cells[i].link == id).last().unwrap_or(col) + 1;
+            let uri = t.links.get(id as usize - 1)?.clone();
+            return Some((t.sb_base + li as u64, (a, b), crate::links::Link::Url(uri)));
+        }
+        let chars: Vec<char> = cells.iter().map(|c| if c.wide == 2 { '\0' } else { c.ch }).collect();
+        let here = env::current_dir().ok().map(|p| p.display().to_string());
+        let cwd = tab.cwd.as_deref().or(here.as_deref());
+        let (a, b, link) = crate::links::find(&chars, col, cwd)?;
+        Some((t.sb_base + li as u64, (a, b), link))
+    }
+
+    /// Si el programa pidió el ratón (vim, htop, lazygit, Claude Code…), se le cuenta el
+    /// clic, el arrastre o la rueda (`code`: 0-2 botones, 32+ movimiento, 64/65 rueda) en
+    /// esa celda. Con Mayús pulsada no: se selecciona como siempre. Devuelve si se contó.
+    fn mouse_report(&mut self, p: Point, code: u8, release: bool, flags: u64) -> bool {
+        let (mode, sgr) = {
+            let t = self.tabs[self.active].sh.term();
+            (t.mouse, t.mouse_sgr)
+        };
+        let wheel = code >= 64;
+        if mode == 0 || flags & (1 << 17) != 0 || (self.tabs[self.active].scroll != 0 && !wheel) {
+            return false;
+        }
+        let Some((col, row)) = self.screen_cell(p) else { return self.mouse_btn.is_some() };
+        let motion = (32..64).contains(&code);
+        if motion && !(mode == 1003 || (mode >= 1002 && self.mouse_btn.is_some())) {
+            return true; // el programa no pidió el movimiento (o no con este botón)
+        }
+        let mods = if flags & (1 << 19) != 0 { 8 } else { 0 } | if flags & (1 << 18) != 0 { 16 } else { 0 };
+        let (col, row) = (col + 1, row + 1);
+        let b = code | mods;
+        let bytes: Vec<u8> = if sgr {
+            format!("\x1b[<{b};{col};{row}{}", if release { 'm' } else { 'M' }).into_bytes()
+        } else {
+            // formato clásico: un byte por valor (+32), coordenadas hasta 223
+            let b = if release { 3 | mods } else { b };
+            let enc = |v: usize| (v + 32).min(255) as u8;
+            vec![0x1b, b'[', b'M', enc(b as usize), enc(col), enc(row)]
+        };
+        self.tabs[self.active].sh.pty.write(&bytes);
+        true
+    }
+
+    /// Con ⌘ pulsada, el enlace bajo el ratón se subraya (y el puntero pasa a ser la mano).
+    fn update_link(&mut self, p: Point, flags: u64) {
+        let link = if flags & (1 << 20) != 0 && p.y >= BAR_H { self.link_at(p).map(|(l, (a, b), _)| (l, a, b)) } else { None };
+        if link != self.link {
+            self.link = link;
+            unsafe {
+                let c = if link.is_some() { msg![Id; cls("NSCursor"), "pointingHandCursor"] } else { msg![Id; cls("NSCursor"), "arrowCursor"] };
+                msg![(); c, "set"];
+            }
+            self.redraw();
+        }
+    }
+
+    /// Arrastrando una pestaña: pasa al hueco que hay bajo el ratón.
+    fn drag_to(&mut self, x: f64) {
+        let Some(i) = self.drag_tab else { return };
+        let b = self.bar();
+        let j = (((x - b.tab0).max(0.0) / b.tab_w) as usize).min(self.tabs.len() - 1);
+        if j != i {
+            let t = self.tabs.remove(i);
+            self.tabs.insert(j, t);
+            self.active = j;
+            self.drag_tab = Some(j);
+            self.hover = None;
+            self.redraw();
+        }
+    }
+
+    /// Desplaza la vista para que el prompt anterior (o siguiente) quede arriba (OSC 133;A).
+    fn jump_prompt(&mut self, up: bool) {
+        let target = {
+            let tab = &self.tabs[self.active];
+            let t = tab.sh.term();
+            let sb = t.scrollback.len() as u64;
+            let top = t.sb_base + sb - tab.scroll as u64; // línea absoluta arriba de la vista
+            let p = if up { t.prompts.iter().rev().find(|&&p| p < top).copied() } else { t.prompts.iter().find(|&&p| p > top).copied() };
+            p.map(|p| (t.sb_base + sb).saturating_sub(p).min(sb) as usize)
+        };
+        match target {
+            Some(s) => self.tab().scroll = s,
+            None if !up => self.tab().scroll = 0,
+            None => return,
+        }
+        self.redraw();
+    }
+
+    fn scroll_by(&mut self, lines: i64) {
+        let max = self.tabs[self.active].sh.term().scrollback.len() as i64;
+        let t = self.tab();
+        t.scroll = (t.scroll as i64 + lines).clamp(0, max) as usize;
+        self.redraw();
+    }
+
+    // ------------------------------------------------------------ búsqueda (⌘F)
+
+    fn toggle_find(&mut self) {
+        self.find = match self.find.take() {
+            Some(_) => None,
+            None => Some(Find { query: String::new(), hits: Vec::new(), cur: 0 }),
+        };
+        self.redraw();
+    }
+
+    /// Recalcula los resultados; `jump`: ir al más reciente.
+    fn refresh_find(&mut self, jump: bool) {
+        let Some(f) = &mut self.find else { return };
+        let q: Vec<char> = f.query.chars().flat_map(char::to_lowercase).collect();
+        let old = f.hits.get(f.cur).copied();
+        f.hits.clear();
+        if !q.is_empty() {
+            let t = self.tabs[self.active].sh.term();
+            for li in 0..t.scrollback.len() + t.rows {
+                let Some(row) = t.line(li) else { continue };
+                // Texto de la fila sin las mitades de los anchos, y la columna de cada carácter.
+                let (mut text, mut cols) = (Vec::with_capacity(row.len()), Vec::with_capacity(row.len()));
+                for (x, c) in row.iter().enumerate() {
+                    if c.wide != 2 {
+                        text.push(c.ch.to_lowercase().next().unwrap_or(c.ch));
+                        cols.push(x);
+                    }
+                }
+                let mut i = 0;
+                while i + q.len() <= text.len() {
+                    if text[i..i + q.len()] == q[..] {
+                        let end = cols.get(i + q.len()).copied().unwrap_or(row.len());
+                        f.hits.push((t.sb_base + li as u64, cols[i], end));
+                        i += q.len();
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        f.cur = match (jump, old) {
+            (false, Some(o)) => f.hits.iter().position(|h| *h == o).unwrap_or(f.hits.len().saturating_sub(1)),
+            _ => f.hits.len().saturating_sub(1),
+        };
+        if jump {
+            self.show_hit();
+        }
+        self.redraw();
+    }
+
+    fn find_step(&mut self, older: bool) {
+        let Some(f) = &mut self.find else { return };
+        let n = f.hits.len();
+        if n == 0 {
+            return;
+        }
+        f.cur = if older { (f.cur + n - 1) % n } else { (f.cur + 1) % n };
+        self.show_hit();
+        self.redraw();
+    }
+
+    /// Desplaza la vista para que se vea el resultado actual.
+    fn show_hit(&mut self) {
+        let Some(&(abs, _, _)) = self.find.as_ref().and_then(|f| f.hits.get(f.cur)) else { return };
+        let (sb, base, rows) = {
+            let t = self.tabs[self.active].sh.term();
+            (t.scrollback.len(), t.sb_base, t.rows)
+        };
+        let Some(li) = abs.checked_sub(base).map(|v| v as usize) else { return };
+        let tab = self.tab();
+        let first = sb - tab.scroll.min(sb);
+        if li < first || li >= first + rows {
+            tab.scroll = sb - li.saturating_sub(rows / 2).min(sb);
+        }
+    }
+
+    /// Teclas con la búsqueda abierta (como en Windows). Devuelve si eran para ella.
+    fn find_key(&mut self, code: u16, chars: &str, shift: bool) -> bool {
+        let Some(f) = &mut self.find else { return false };
+        match code {
+            53 => {
+                self.find = None;
+                self.redraw();
+            }
+            36 | 76 | 126 | 125 | 99 /* F3 */ => self.find_step(code == 126 || (code != 125 && !shift)),
+            51 => {
+                f.query.pop();
+                self.refresh_find(true);
+            }
+            _ => {
+                let add: String = chars.chars().filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c)).collect();
+                if add.is_empty() {
+                    return true;
+                }
+                f.query.push_str(&add);
+                self.refresh_find(true);
+            }
+        }
+        true
     }
 
     fn draw(&mut self, ctx: Id) {
@@ -1117,7 +1423,15 @@ impl Ui {
         let top = t.scrollback.len() - tab.scroll;
         let sel = tab.selection();
         let cursor = (tab.scroll == 0 && t.cursor_visible).then_some((t.cx, t.cy));
+        let focused = unsafe { msg![bool; self.win, "isKeyWindow"] };
+        // Forma pedida por el programa (DECSCUSR): 3-4 subrayado, 5-6 barra; si no, bloque.
+        // Sin foco, un contorno.
+        let block = focused && !matches!(t.cursor_style, 3..=6);
         let y0 = BAR_H + PAD;
+        let (find, cur_hit) = match &self.find {
+            Some(f) => (f.hits.as_slice(), f.hits.get(f.cur).copied()),
+            None => (&[][..], None),
+        };
 
         for y in 0..t.rows {
             let Some(row) = t.line(top + y) else { break };
@@ -1134,11 +1448,22 @@ impl Ui {
                 if a.flags & DIM != 0 {
                     fg = blend(fg, bg);
                 }
-                let abs = (top + y, x);
+                let line = t.sb_base + (top + y) as u64;
+                let abs = (line, x);
+                if find.iter().any(|&(l, a, b)| l == line && x >= a && x < b) {
+                    bg = if cur_hit.is_some_and(|(l, a, b)| l == line && x >= a && x < b) { HIT_CUR } else { HIT_BG };
+                    if bg == HIT_CUR {
+                        fg = BG;
+                    }
+                }
                 if sel.is_some_and(|(s, e)| abs >= s && abs < e) {
                     bg = SEL_BG;
                 }
-                if cursor == Some((x, y)) {
+                let hovered = self.link.is_some_and(|(l, a, b)| l == line && x >= a && x < b);
+                if hovered {
+                    fg = LINK;
+                }
+                if block && cursor == Some((x, y)) {
                     (fg, bg) = (BG, CURSOR);
                 }
                 let w = if cell.wide == 1 { 2.0 } else { 1.0 };
@@ -1164,19 +1489,48 @@ impl Ui {
                         }
                     }
                 }
-                if a.flags & UNDER != 0 {
+                if a.flags & UNDER != 0 || hovered {
                     fill(fg, rect(px, py + asc + 2.0, cw * w, 1.0));
                 }
             }
-            // El cursor puede estar más allá del final de una fila corta.
-            if let Some((cx, cy)) = cursor {
-                if cy == y && cx >= row.len().min(t.cols) {
-                    fill(CURSOR, rect(PAD + cx as f64 * cw, py, cw, chh));
+            if let Some((cx, _)) = cursor.filter(|&(_, cy)| cy == y) {
+                let x = PAD + cx as f64 * cw;
+                let wide = row.get(cx).is_some_and(|c| c.wide == 1);
+                let w = if wide { 2.0 * cw } else { cw };
+                if !focused {
+                    unsafe { stroke_rect(ctx, rect(x + 0.5, py + 0.5, w - 1.0, chh - 1.0), CURSOR) };
+                } else if !block {
+                    let thin = if matches!(t.cursor_style, 3 | 4) { rect(x, py + chh - 2.0, w, 2.0) } else { rect(x, py, 2.0, chh) };
+                    fill(CURSOR, thin);
+                } else if cx >= row.len().min(t.cols) {
+                    // más allá del final de una fila corta: no hay celda que invertir
+                    fill(CURSOR, rect(x, py, cw, chh));
                 }
             }
         }
         drop(t);
+        if let Some(f) = &self.find {
+            unsafe { self.draw_find(ctx, f, bounds.s.w) };
+        }
         self.draw_bar(ctx, bounds.s.w);
+    }
+
+    /// Recuadro de búsqueda arriba a la derecha (como `draw_find` de app.rs).
+    unsafe fn draw_find(&self, ctx: Id, f: &Find, w: f64) {
+        let status = if f.query.is_empty() {
+            "Enter: más antiguo · ⇧Enter: más nuevo · Esc".to_string()
+        } else if f.hits.is_empty() {
+            "sin resultados".to_string()
+        } else {
+            format!("{}/{}", f.cur + 1, f.hits.len())
+        };
+        let s = format!("buscar: {}▏  {status}", f.query);
+        let bw = text_width(self.ui_font, &s) + 28.0;
+        let r = rect((w - bw - PAD - 8.0).max(4.0), BAR_H + 6.0, bw, 28.0);
+        round_fill(ctx, rect(r.o.x - 1.0, r.o.y - 1.0, r.s.w + 2.0, r.s.h + 2.0), 7.0, CURSOR, false);
+        round_fill(ctx, r, 6.0, TAB_BG, false);
+        let fg = if !f.query.is_empty() && f.hits.is_empty() { ANSI[1] } else { FG };
+        draw_text(ctx, self.ui_font, &s, r.o.x + 14.0, r.o.y + r.s.h / 2.0, r.s.w - 20.0, fg);
     }
 
     /// La barra de pestañas, como `draw_bar` de app.rs.
@@ -1454,6 +1808,13 @@ unsafe fn fill_rect(ctx: Id, r: Rect, c: u32) {
     CGContextFillRect(ctx, r);
 }
 
+unsafe fn stroke_rect(ctx: Id, r: Rect, c: u32) {
+    let (r_, g, b) = rgbf(c);
+    CGContextSetRGBStrokeColor(ctx, r_, g, b, 1.0);
+    CGContextSetLineWidth(ctx, 1.0);
+    CGContextStrokeRect(ctx, r);
+}
+
 unsafe fn fill_oval(ctx: Id, r: Rect, c: u32) {
     let (r_, g, b) = rgbf(c);
     CGContextSetRGBFillColor(ctx, r_, g, b, 1.0);
@@ -1583,6 +1944,16 @@ extern "C" fn dirty(this: Id, _: Sel) {
         if title {
             u.sync_title();
         }
+        if u.tabs[u.active].sh.term().sync {
+            // El programa está a mitad de un fotograma (2026): se pinta al terminar, o dentro
+            // de 100 ms si no termina nunca.
+            unsafe { msg![(); u.view, "performSelector:withObject:afterDelay:", sel("lucqaRedraw\0"); Sel, NIL; Id, 0.1f64; f64] };
+            return;
+        }
+        if u.find.is_some() {
+            u.refresh_find(false);
+        }
+        sistema::after_update(u);
         u.redraw();
     });
     // Estado ocupado (o sin pestañas aún): el lector no avisa otra vez hasta que se lea lo
@@ -1604,6 +1975,8 @@ extern "C" fn tick(_: Id, _: Sel, _timer: Id) {
         if changed {
             u.redraw();
         }
+        sistema::after_update(u);
+        sistema::autosave(u);
         u.tip_tick();
     });
 }
@@ -1620,14 +1993,27 @@ extern "C" fn shell_exit(_: Id, _: Sel, n: Id) {
 
 extern "C" fn key_down(_: Id, _: Sel, ev: Id) {
     let flags = unsafe { msg![u64; ev, "modifierFlags"] };
-    if flags & (1 << 20) != 0 {
-        return; // Cmd: atajos del menú (ya se trataron antes de llegar aquí)
-    }
     let (shift, opt, ctrl) = (flags & (1 << 17) != 0, flags & (1 << 19) != 0, flags & (1 << 18) != 0);
     let code = unsafe { msg![u16; ev, "keyCode"] };
-    // Renombrando una pestaña: las teclas son para el nombre.
+    if flags & (1 << 20) != 0 {
+        // ⌘↑ / ⌘↓: al prompt anterior / siguiente (marcas OSC 133 de la shell). Lo demás
+        // con ⌘ son atajos del menú (ya se trataron antes de llegar aquí).
+        if code == 126 || code == 125 {
+            with_ui(|u| u.jump_prompt(code == 126));
+        }
+        return;
+    }
+    // Renombrando una pestaña o buscando: las teclas son para eso.
     let chars = string(unsafe { msg![Id; ev, "characters"] });
-    if with_ui(|u| u.rename_key(code, &chars)).unwrap_or(false) {
+    if with_ui(|u| u.rename_key(code, &chars) || u.find_key(code, &chars, shift)).unwrap_or(false) {
+        return;
+    }
+    // Mayús+RePág / Mayús+AvPág: una pantalla del historial.
+    if shift && (code == 116 || code == 121) {
+        with_ui(|u| {
+            let page = u.tabs[u.active].sh.term().rows as i64 - 1;
+            u.scroll_by(if code == 116 { page } else { -page });
+        });
         return;
     }
     if ctrl && code == 48 {
@@ -1685,6 +2071,15 @@ extern "C" fn key_down(_: Id, _: Sel, ev: Id) {
 extern "C" fn key_equivalent(_: Id, _: Sel, ev: Id) -> bool {
     let flags = unsafe { msg![u64; ev, "modifierFlags"] };
     let chars = string(unsafe { msg![Id; ev, "charactersIgnoringModifiers"] });
+    // ⌘F: buscar en lo que salió; ⌘G / ⌘⇧G: el resultado siguiente o anterior.
+    if flags & (1 << 20) != 0 && chars == "f" {
+        with_ui(|u| u.toggle_find());
+        return true;
+    }
+    if flags & (1 << 20) != 0 && chars == "g" && with_ui(|u| u.find.is_some()).unwrap_or(false) {
+        with_ui(|u| u.find_step(flags & (1 << 17) != 0));
+        return true;
+    }
     // ⌘A renombrando: elegir todo el nombre.
     if flags & (1 << 20) != 0 && chars == "a" && with_ui(|u| u.rename.as_mut().map(|r| r.all = true).is_some()).unwrap_or(false) {
         with_ui(|u| u.redraw());
@@ -1700,8 +2095,9 @@ extern "C" fn key_equivalent(_: Id, _: Sel, ev: Id) -> bool {
     true
 }
 
-extern "C" fn scroll_wheel(_: Id, _: Sel, ev: Id) {
-    let (dy, precise) = unsafe { (msg![f64; ev, "scrollingDeltaY"], msg![bool; ev, "hasPreciseScrollingDeltas"]) };
+extern "C" fn scroll_wheel(this: Id, _: Sel, ev: Id) {
+    let (dy, precise, flags) = unsafe { (msg![f64; ev, "scrollingDeltaY"], msg![bool; ev, "hasPreciseScrollingDeltas"], msg![u64; ev, "modifierFlags"]) };
+    let p = mouse_point(this, ev);
     with_ui(|u| {
         let ch = u.fonts.ch;
         let a = u.tab();
@@ -1711,15 +2107,37 @@ extern "C" fn scroll_wheel(_: Id, _: Sel, ev: Id) {
             return;
         }
         a.wheel -= lines as f64 * ch;
-        // Pantalla alternativa (less, vim…): la rueda son flechas para el programa.
-        if a.sh.term().in_alt() {
-            let key: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
-            a.sh.pty.write(&key.repeat(lines.unsigned_abs() as usize));
+        // ⌘ + rueda: tamaño de letra (como Ctrl + rueda en Windows).
+        if flags & (1 << 20) != 0 {
+            u.set_font(u.pt + lines.signum() as f64);
             return;
         }
-        let max = a.sh.term().scrollback.len() as i64;
-        a.scroll = (a.scroll as i64 + lines).clamp(0, max) as usize;
-        u.redraw();
+        // El programa pidió el ratón: la rueda es suya (64 arriba, 65 abajo).
+        if u.mouse_report(p, if lines > 0 { 64 } else { 65 }, false, flags) {
+            for _ in 1..lines.unsigned_abs() {
+                u.mouse_report(p, if lines > 0 { 64 } else { 65 }, false, flags);
+            }
+            return;
+        }
+        // Pantalla alternativa (less, vim…): la rueda son flechas para el programa.
+        if u.tabs[u.active].sh.term().in_alt() {
+            let key: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+            u.tabs[u.active].sh.pty.write(&key.repeat(lines.unsigned_abs() as usize));
+            return;
+        }
+        u.scroll_by(lines);
+    });
+}
+
+/// Pellizco en el trackpad: tamaño de letra.
+extern "C" fn magnify(_: Id, _: Sel, ev: Id) {
+    let m = unsafe { msg![f64; ev, "magnification"] };
+    with_ui(|u| {
+        u.zoom += m;
+        if u.zoom.abs() >= 0.12 {
+            u.set_font(u.pt + u.zoom.signum());
+            u.zoom = 0.0;
+        }
     });
 }
 
@@ -1736,10 +2154,12 @@ enum After {
     Menu(Popup),
     Zoom(Id),
     Drag(Id),
+    Open(crate::links::Link),
 }
 
 extern "C" fn mouse_down(this: Id, _: Sel, ev: Id) {
     let p = mouse_point(this, ev);
+    let (clicks, flags) = unsafe { (msg![isize; ev, "clickCount"], msg![u64; ev, "modifierFlags"]) };
     let after = with_ui(|u| {
         // Un clic fuera del recuadro del nombre lo guarda.
         if let Some(i) = u.rename.as_ref().and_then(|r| u.index_of(r.id)) {
@@ -1749,17 +2169,45 @@ extern "C" fn mouse_down(this: Id, _: Sel, ev: Id) {
             }
         }
         u.tip = None;
-        u.selecting = p.y >= BAR_H;
+        u.selecting = false;
         if p.y >= BAR_H {
+            if u.mouse_report(p, 0, false, flags) {
+                u.mouse_btn = Some(0);
+                return After::Nothing;
+            }
+            // ⌘+clic: abrir el enlace (URL o ruta con su línea).
+            if flags & (1 << 20) != 0 {
+                if let Some((_, _, link)) = u.link_at(p) {
+                    return After::Open(link);
+                }
+            }
             let c = u.cell_at(p);
-            u.tab().sel = Some((c, c));
+            let sel = match clicks {
+                // Doble clic: la palabra (o ruta) bajo el ratón; triple: la línea entera.
+                2 => {
+                    // la letra que hay debajo (no el borde más cercano, como para arrastrar)
+                    let under = u.screen_cell(p).map_or(c.1, |(x, _)| x);
+                    u.word_at((c.0, under))
+                }
+                3 => Some(((c.0, 0), (c.0, u.tabs[u.active].sh.term().cols))),
+                _ => Some((c, c)),
+            };
+            u.tab().sel = sel;
+            if clicks >= 2 {
+                u.sel_to_editor();
+            } else {
+                u.selecting = true;
+            }
             u.redraw();
             return After::Nothing;
         }
-        let double = unsafe { msg![isize; ev, "clickCount"] } == 2;
+        let double = clicks == 2;
         match u.bar().hit(p) {
             Some(BarHit::Tab(i)) if double => u.start_rename(i),
-            Some(BarHit::Tab(i)) => u.select(i),
+            Some(BarHit::Tab(i)) => {
+                u.select(i);
+                u.drag_tab = Some(i); // arrastrarla la mueve
+            }
             Some(BarHit::Close(i)) => u.close(i),
             Some(BarHit::New) => {
                 let cwd = u.tab().cwd.clone();
@@ -1776,13 +2224,23 @@ extern "C" fn mouse_down(this: Id, _: Sel, ev: Id) {
         Some(After::Menu(m)) => popup(m),
         Some(After::Zoom(win)) => unsafe { msg![(); win, "performZoom:", NIL; Id] },
         Some(After::Drag(win)) => unsafe { msg![(); win, "performWindowDragWithEvent:", ev; Id] },
+        Some(After::Open(link)) => crate::links::open(&link),
         _ => {}
     }
 }
 
 extern "C" fn mouse_dragged(this: Id, _: Sel, ev: Id) {
     let p = mouse_point(this, ev);
+    let flags = unsafe { msg![u64; ev, "modifierFlags"] };
     with_ui(|u| {
+        if u.drag_tab.is_some() {
+            u.drag_to(p.x);
+            return;
+        }
+        if let Some(b) = u.mouse_btn {
+            u.mouse_report(p, 32 + b, false, flags);
+            return;
+        }
         if !u.selecting {
             return;
         }
@@ -1795,17 +2253,96 @@ extern "C" fn mouse_dragged(this: Id, _: Sel, ev: Id) {
     });
 }
 
-/// El ratón se mueve: qué hay debajo en la barra (para iluminarlo).
+extern "C" fn mouse_up(this: Id, _: Sel, ev: Id) {
+    let p = mouse_point(this, ev);
+    let flags = unsafe { msg![u64; ev, "modifierFlags"] };
+    with_ui(|u| {
+        u.drag_tab = None;
+        if let Some(b) = u.mouse_btn {
+            u.mouse_report(p, b, true, flags);
+            u.mouse_btn = None;
+            return;
+        }
+        if std::mem::take(&mut u.selecting) {
+            u.sel_to_editor();
+            let t = u.tab();
+            if matches!(t.sel, Some((a, b)) if a == b) {
+                t.sel = None;
+            }
+            u.redraw();
+        }
+    });
+}
+
+/// El ratón se mueve: lo de la barra se ilumina; con ⌘, el enlace de debajo; y el
+/// programa que pidió todo el movimiento (1003) lo recibe.
 extern "C" fn mouse_moved(this: Id, _: Sel, ev: Id) {
     let p = mouse_point(this, ev);
+    let flags = unsafe { msg![u64; ev, "modifierFlags"] };
     with_ui(|u| {
         let hit = if p.y < BAR_H { u.bar().hit(p) } else { None };
         u.set_hover(hit);
+        if p.y >= BAR_H && u.mouse_btn.is_none() {
+            u.mouse_report(p, 35, false, flags);
+        }
+        u.update_link(p, flags);
     });
 }
 
 extern "C" fn mouse_exited(_: Id, _: Sel, _ev: Id) {
-    with_ui(|u| u.set_hover(None));
+    with_ui(|u| {
+        u.set_hover(None);
+        if u.link.take().is_some() {
+            u.redraw();
+        }
+    });
+}
+
+/// ⌘ se pulsa o se suelta: el enlace bajo el ratón se ilumina o se apaga.
+extern "C" fn flags_changed(this: Id, _: Sel, ev: Id) {
+    let flags = unsafe { msg![u64; ev, "modifierFlags"] };
+    let p = unsafe {
+        let w = msg![Point; msg![Id; this, "window"], "mouseLocationOutsideOfEventStream"];
+        msg![Point; this, "convertPoint:fromView:", w; Point, NIL; Id]
+    };
+    with_ui(|u| u.update_link(p, flags));
+}
+
+/// Clic central: en la barra cierra la pestaña; en el texto, para el programa que lo pida.
+extern "C" fn other_mouse_down(this: Id, _: Sel, ev: Id) {
+    let p = mouse_point(this, ev);
+    let flags = unsafe { msg![u64; ev, "modifierFlags"] };
+    with_ui(|u| {
+        if p.y < BAR_H {
+            if let Some(BarHit::Tab(i) | BarHit::Close(i)) = u.bar().hit(p) {
+                u.close(i);
+            }
+        } else if u.mouse_report(p, 1, false, flags) {
+            u.mouse_btn = Some(1);
+        }
+    });
+}
+
+extern "C" fn other_mouse_up(this: Id, _: Sel, ev: Id) {
+    let p = mouse_point(this, ev);
+    let flags = unsafe { msg![u64; ev, "modifierFlags"] };
+    with_ui(|u| {
+        if u.mouse_btn == Some(1) {
+            u.mouse_report(p, 1, true, flags);
+            u.mouse_btn = None;
+        }
+    });
+}
+
+extern "C" fn right_mouse_up(this: Id, _: Sel, ev: Id) {
+    let p = mouse_point(this, ev);
+    let flags = unsafe { msg![u64; ev, "modifierFlags"] };
+    with_ui(|u| {
+        if u.mouse_btn == Some(2) {
+            u.mouse_report(p, 2, true, flags);
+            u.mouse_btn = None;
+        }
+    });
 }
 
 /// El texto asociado a un elemento de menú.
@@ -1858,10 +2395,47 @@ extern "C" fn show_menu(_: Id, _: Sel, _sender: Id) {
     }
 }
 
+/// Arrastrar archivos del Finder a la ventana: se aceptan (copiar).
+extern "C" fn dragging_entered(_: Id, _: Sel, _info: Id) -> usize {
+    1 // NSDragOperationCopy
+}
+
+/// Archivos soltados: se escriben sus rutas (entre comillas si llevan espacios), como si se
+/// hubieran tecleado.
+extern "C" fn perform_drag(_: Id, _: Sel, info: Id) -> bool {
+    let paths = file_paths(unsafe { msg![Id; info, "draggingPasteboard"] });
+    if paths.is_empty() {
+        return false;
+    }
+    let text = quote_paths(&paths);
+    with_ui(|u| {
+        u.tab().send(text.as_bytes());
+        u.redraw();
+    });
+    true
+}
+
 /// Clic derecho en una pestaña: su menú.
 extern "C" fn right_mouse_down(this: Id, _: Sel, ev: Id) {
     let p = mouse_point(this, ev);
     if p.y >= BAR_H {
+        let flags = unsafe { msg![u64; ev, "modifierFlags"] };
+        let reported = with_ui(|u| {
+            let r = u.mouse_report(p, 2, false, flags);
+            if r {
+                u.mouse_btn = Some(2);
+            }
+            r
+        });
+        if reported == Some(false) {
+            // Como en Windows: con selección copia, sin selección pega.
+            if with_ui(|u| u.tabs[u.active].sel.is_some()).unwrap_or(false) {
+                copy(this, std::ptr::null(), NIL);
+                with_ui(|u| u.tab().sel = None);
+            } else {
+                paste(this, std::ptr::null(), NIL);
+            }
+        }
         return;
     }
     let hit = with_ui(|u| u.bar().hit(p)).flatten();
@@ -1872,7 +2446,6 @@ extern "C" fn right_mouse_down(this: Id, _: Sel, ev: Id) {
     }
 }
 
-/// La pestaña del menú: el `tag` del elemento elegido.
 /// La pestaña del menú: el `tag` guarda su id (los índices cambian si mientras tanto se
 /// cierra otra); su índice de ahora, si sigue abierta.
 fn menu_tab(u: &Ui, sender: Id) -> Option<usize> {
@@ -1925,7 +2498,11 @@ extern "C" fn menu_kill_left(_: Id, _: Sel, sender: Id) {
 extern "C" fn copy(_: Id, _: Sel, _sender: Id) {
     let text = with_ui(|u| {
         let t = u.tab();
-        t.selection().map(|(s, e)| t.sh.term().text_range(s, e).replace("\r\n", "\n"))
+        t.selection().map(|(s, e)| {
+            let term = t.sh.term();
+            let idx = |p: Pos| (p.0.saturating_sub(term.sb_base) as usize, p.1);
+            term.text_range(idx(s), idx(e)).replace("\r\n", "\n")
+        })
     })
     .flatten();
     if let Some(text) = text {
@@ -1939,10 +2516,122 @@ extern "C" fn copy(_: Id, _: Sel, _sender: Id) {
     }
 }
 
+/// Rutas separadas por espacios, entre comillas si llevan espacios.
+fn quote_paths(paths: &[String]) -> String {
+    paths.iter().map(|p| if p.contains(' ') { format!("\"{p}\"") } else { p.clone() }).collect::<Vec<_>>().join(" ")
+}
+
+/// Las rutas de los archivos de un portapapeles o de lo que se suelta (Finder).
+fn file_paths(pb: Id) -> Vec<String> {
+    unsafe {
+        let classes = msg![Id; cls("NSArray"), "arrayWithObject:", cls("NSURL"); Id];
+        let key = ns("NSPasteboardURLReadingFileURLsOnlyKey");
+        let yes = msg![Id; cls("NSNumber"), "numberWithBool:", true; bool];
+        let opts = msg![Id; cls("NSDictionary"), "dictionaryWithObject:forKey:", yes; Id, key; Id];
+        release(key);
+        let urls = msg![Id; pb, "readObjectsForClasses:options:", classes; Id, opts; Id];
+        if urls.is_null() {
+            return Vec::new();
+        }
+        (0..msg![usize; urls, "count"]).map(|i| string(msg![Id; msg![Id; urls, "objectAtIndex:", i; usize], "path"])).filter(|p| !p.is_empty()).collect()
+    }
+}
+
+/// Archivo nuevo para una imagen pegada: $TMPDIR/lucqa-capturas/captura-AAAAMMDD-HHMMSS.png.
+/// De paso borra las de hace más de 7 días, para que la carpeta no crezca.
+fn capture_path() -> Option<std::path::PathBuf> {
+    let dir = env::temp_dir().join("lucqa-capturas");
+    fs::create_dir_all(&dir).ok()?;
+    if let Ok(rd) = fs::read_dir(&dir) {
+        let week = Duration::from_secs(7 * 24 * 3600);
+        for e in rd.flatten() {
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > week)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let t = local_now();
+    let base = format!("captura-{:04}{:02}{:02}-{:02}{:02}{:02}", t.year + 1900, t.mon + 1, t.mday, t.hour, t.min, t.sec);
+    let mut path = dir.join(format!("{base}.png"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{base}-{n}.png"));
+        n += 1;
+    }
+    Some(path)
+}
+
+#[repr(C)]
+struct Tm {
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+    gmtoff: i64,
+    zone: *const u8,
+}
+
+fn local_now() -> Tm {
+    extern "C" {
+        fn time(t: *mut i64) -> i64;
+        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    unsafe {
+        let now = time(std::ptr::null_mut());
+        let mut tm: Tm = std::mem::zeroed();
+        localtime_r(&now, &mut tm);
+        tm
+    }
+}
+
+/// Una imagen del portapapeles (una captura con ⌘⇧⌃4, «Copiar imagen» del navegador…)
+/// guardada como PNG; devuelve su ruta.
+fn paste_image(pb: Id) -> Option<String> {
+    unsafe {
+        let png_type = ns("public.png");
+        let mut data = msg![Id; pb, "dataForType:", png_type; Id];
+        release(png_type);
+        if data.is_null() {
+            // TIFF (lo que dejan las capturas de macOS): se convierte a PNG.
+            let tiff_type = ns("public.tiff");
+            let tiff = msg![Id; pb, "dataForType:", tiff_type; Id];
+            release(tiff_type);
+            if tiff.is_null() {
+                return None;
+            }
+            let rep = msg![Id; cls("NSBitmapImageRep"), "imageRepWithData:", tiff; Id];
+            if rep.is_null() {
+                return None;
+            }
+            let props = msg![Id; cls("NSDictionary"), "dictionary"];
+            data = msg![Id; rep, "representationUsingType:properties:", 4usize /* PNG */; usize, props; Id];
+            if data.is_null() {
+                return None;
+            }
+        }
+        let bytes = std::slice::from_raw_parts(msg![*const u8; data, "bytes"], msg![usize; data, "length"]);
+        let path = capture_path()?;
+        fs::write(&path, bytes).ok()?;
+        Some(path.display().to_string())
+    }
+}
+
+/// Pega el portapapeles. Archivos copiados en el Finder: sus rutas. Texto: tal cual. Una
+/// imagen: se guarda como PNG en $TMPDIR/lucqa-capturas y se pega su ruta, para dársela a
+/// Claude Code, a `open`… (como en Windows).
 extern "C" fn paste(_: Id, _: Sel, _sender: Id) {
-    let text = unsafe {
-        let pb = msg![Id; cls("NSPasteboard"), "generalPasteboard"];
-        string(msg![Id; pb, "stringForType:", NSPasteboardTypeString; Id])
+    let pb = unsafe { msg![Id; cls("NSPasteboard"), "generalPasteboard"] };
+    let files = file_paths(pb);
+    let text = if !files.is_empty() {
+        quote_paths(&files)
+    } else {
+        let t = string(unsafe { msg![Id; pb, "stringForType:", NSPasteboardTypeString; Id] });
+        if t.is_empty() { paste_image(pb).map(|p| quote_paths(&[p])).unwrap_or_default() } else { t }
     };
     if text.is_empty() {
         return;
@@ -1960,6 +2649,10 @@ extern "C" fn paste(_: Id, _: Sel, _sender: Id) {
         t.send(data.as_bytes());
         u.redraw();
     });
+}
+
+extern "C" fn find(_: Id, _: Sel, _sender: Id) {
+    with_ui(|u| u.toggle_find());
 }
 
 extern "C" fn new_tab(_: Id, _: Sel, _sender: Id) {
@@ -1996,6 +2689,16 @@ fn view_class() -> Id {
         add_method(c, "mouseMoved:", mouse_moved as *const c_void, "v@:@");
         add_method(c, "mouseExited:", mouse_exited as *const c_void, "v@:@");
         add_method(c, "rightMouseDown:", right_mouse_down as *const c_void, "v@:@");
+        add_method(c, "rightMouseUp:", right_mouse_up as *const c_void, "v@:@");
+        add_method(c, "otherMouseDown:", other_mouse_down as *const c_void, "v@:@");
+        add_method(c, "otherMouseUp:", other_mouse_up as *const c_void, "v@:@");
+        add_method(c, "mouseUp:", mouse_up as *const c_void, "v@:@");
+        add_method(c, "flagsChanged:", flags_changed as *const c_void, "v@:@");
+        add_method(c, "magnifyWithEvent:", magnify as *const c_void, "v@:@");
+        add_method(c, "draggingEntered:", dragging_entered as *const c_void, "Q@:@");
+        add_method(c, "performDragOperation:", perform_drag as *const c_void, "B@:@");
+        add_method(c, "lucqaRedraw", redraw_now as *const c_void, "v@:");
+        add_method(c, "lucqaFind:", find as *const c_void, "v@:@");
         add_method(c, "lucqaSshHost:", ssh_host as *const c_void, "v@:@");
         add_method(c, "lucqaEditSsh:", edit_ssh as *const c_void, "v@:@");
         add_method(c, "lucqaFontBigger:", font_bigger as *const c_void, "v@:@");
@@ -2026,24 +2729,60 @@ fn view_class() -> Id {
 
 /// Se cierra la ventana (botón rojo o la última pestaña): mueren todas las shells.
 extern "C" fn window_will_close(_: Id, _: Sel, _note: Id) {
-    let tabs = with_ui_raw(|u| std::mem::take(&mut u.tabs)).unwrap_or_default();
+    let tabs = with_ui_raw(|u| {
+        sistema::save_session(u);
+        std::mem::take(&mut u.tabs)
+    })
+    .unwrap_or_default();
     for t in tabs {
         t.sh.pty.kill();
     }
 }
 
+/// Al cerrarse la ventana, se sale. En el modo Quake no: la ventana solo se esconde (y
+/// AppKit lo cuenta como cerrar la última).
+extern "C" fn quit_when_closed(_: Id, _: Sel, _app: Id) -> bool {
+    !with_ui_raw(|u| u.quake).unwrap_or(false)
+}
+
+/// ⌘Q: se guarda la sesión antes de salir (la ventana puede no llegar a cerrarse).
+extern "C" fn app_will_terminate(_: Id, _: Sel, _note: Id) {
+    with_ui_raw(sistema::save_session);
+}
+
 /// La ventana gana o pierde el foco: el texto de la pestaña activa se atenúa sin foco.
 extern "C" fn window_focus(_: Id, _: Sel, _note: Id) {
-    with_ui(|u| u.redraw());
+    with_ui(|u| {
+        let focused = unsafe { msg![bool; u.win, "isKeyWindow"] };
+        let t = &mut u.tabs[u.active];
+        // 1004: el programa (vim, Claude Code…) quiere saber si tiene el foco.
+        if t.sh.term().focus_events {
+            t.sh.pty.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        }
+        if focused {
+            t.unseen = false;
+            if t.progress.0 == 2 {
+                t.progress = (0, 0); // el «falló» ya se vio
+            }
+        }
+        u.redraw();
+    });
+}
+
+/// Repintar (lo pide la salida sincronizada si el programa tarda en terminar su fotograma).
+extern "C" fn redraw_now(this: Id, _: Sel) {
+    unsafe { msg![(); this, "setNeedsDisplay:", true; bool] };
 }
 
 fn delegate() -> Id {
     unsafe {
         let c = objc_allocateClassPair(cls("NSObject"), b"LucqaDelegate\0".as_ptr(), 0);
-        add_method(c, "applicationShouldTerminateAfterLastWindowClosed:", yes as *const c_void, "B@:@");
+        add_method(c, "applicationShouldTerminateAfterLastWindowClosed:", quit_when_closed as *const c_void, "B@:@");
         add_method(c, "windowWillClose:", window_will_close as *const c_void, "v@:@");
         add_method(c, "windowDidBecomeKey:", window_focus as *const c_void, "v@:@");
         add_method(c, "windowDidResignKey:", window_focus as *const c_void, "v@:@");
+        add_method(c, "applicationDidBecomeActive:", sistema::app_active as *const c_void, "v@:@");
+        add_method(c, "applicationWillTerminate:", app_will_terminate as *const c_void, "v@:@");
         objc_registerClassPair(c);
         msg![Id; msg![Id; c, "alloc"], "init"]
     }
@@ -2088,7 +2827,7 @@ fn menu(app: Id) {
                     item("Pestaña anterior", "lucqaPrevTab:", "[", CMD | SHIFT),
                 ],
             ),
-            submenu("Edición", &[item("Copiar", "copy:", "c", CMD), item("Pegar", "paste:", "v", CMD)]),
+            submenu("Edición", &[item("Copiar", "copy:", "c", CMD), item("Pegar", "paste:", "v", CMD), sep(), item("Buscar", "lucqaFind:", "f", CMD)]),
             submenu(
                 "Visualización",
                 &[
@@ -2133,8 +2872,14 @@ fn set_dock_icon(app: Id) {
 }
 
 pub fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
     prepare_env();
+    // --quake: baja desde arriba con un atajo global (LUCQA_QUAKE_KEY, Ctrl+º por defecto).
+    // ponytail: volver a ejecutar `lucqa-term --quake` abre otra; en Windows avisa a la primera.
+    let quake = args.first().map(String::as_str) == Some("--quake");
+    if quake {
+        args.remove(0);
+    }
     if args.first().map(String::as_str) == Some("--test") {
         return test_mode(&args[1..]);
     }
@@ -2158,22 +2903,38 @@ pub fn main() {
         let (w, h) = (100.0 * fonts.cw + 2.0 * PAD, 30.0 * fonts.ch + 2.0 * PAD + BAR_H);
         // titulada, cerrable, minimizable, redimensionable y con el contenido bajo la barra
         // de título: la barra de pestañas la dibujamos nosotros, con los botones encima.
-        let style = 15usize | 1 << 15;
-        let win = msg![Id; msg![Id; cls("NSWindow"), "alloc"], "initWithContentRect:styleMask:backing:defer:", rect(0.0, 0.0, w, h); Rect, style; usize, 2usize; usize, false; bool];
+        let (win_class, style, frame) = if quake {
+            (sistema::quake_window_class(), 0usize /* sin borde */, sistema::quake_frame())
+        } else {
+            (cls("NSWindow"), 15usize | 1 << 15, rect(0.0, 0.0, w, h))
+        };
+        let win = msg![Id; msg![Id; win_class, "alloc"], "initWithContentRect:styleMask:backing:defer:", frame; Rect, style; usize, 2usize; usize, false; bool];
+        let (w, h) = (frame.s.w, frame.s.h);
+        if quake {
+            msg![(); win, "setLevel:", 3isize /* flotante: encima de las demás */; isize];
+            msg![(); win, "setCollectionBehavior:", 1usize | 256 /* en todos los escritorios y sobre pantalla completa */; usize];
+            if let Err(e) = sistema::register_quake_key() {
+                eprintln!("lucqa-term: {e}");
+            }
+        }
         msg![(); win, "setTitlebarAppearsTransparent:", true; bool];
         // Una barra de herramientas vacía y compacta hace la de título más alta (40 pt) con los
         // botones centrados en ella (a 20 pt), como en Safari: ahí van nuestras pestañas.
         let id = ns("lucqa");
         let tb = msg![Id; msg![Id; cls("NSToolbar"), "alloc"], "initWithIdentifier:", id; Id];
         release(id);
-        msg![(); win, "setToolbar:", tb; Id];
-        msg![(); win, "setToolbarStyle:", 4isize /* unificada compacta */; isize];
+        if !quake {
+            msg![(); win, "setToolbar:", tb; Id];
+            msg![(); win, "setToolbarStyle:", 4isize /* unificada compacta */; isize];
+        }
         msg![(); win, "setTitleVisibility:", 1isize /* oculto */; isize];
         msg![(); win, "setAcceptsMouseMovedEvents:", true; bool];
         let bg = msg![Id; cls("NSColor"), "colorWithSRGBRed:green:blue:alpha:", rgbf(BAR_BG).0; f64, rgbf(BAR_BG).1; f64, rgbf(BAR_BG).2; f64, 1.0f64; f64];
         msg![(); win, "setBackgroundColor:", bg; Id];
         let view = msg![Id; msg![Id; view_class(), "alloc"], "initWithFrame:", rect(0.0, 0.0, w, h); Rect];
         msg![(); win, "setContentView:", view; Id];
+        let types = msg![Id; cls("NSArray"), "arrayWithObject:", NSPasteboardTypeFileURL; Id];
+        msg![(); view, "registerForDraggedTypes:", types; Id];
         msg![(); win, "setDelegate:", delegate; Id];
         msg![bool; win, "makeFirstResponder:", view; Id];
         // Para saber cuándo el ratón sale de la ventana (y apagar lo iluminado de la barra).
@@ -2183,13 +2944,17 @@ pub fn main() {
 
         UI.with(|u| {
             *u.borrow_mut() =
-                Some(Ui { fonts, ui_font, icons: HashMap::new(), tabs: Vec::new(), active: 0, next_id: 0, win, view, hover: None, hover_at: Instant::now(), tip: None, rename: None, pt, selecting: false })
+                Some(Ui { fonts, ui_font, icons: HashMap::new(), tabs: Vec::new(), active: 0, next_id: 0, win, view, hover: None, hover_at: Instant::now(), tip: None, rename: None, pt, selecting: false, mouse_btn: None, drag_tab: None, link: None, find: None, zoom: 0.0, tab0: if quake { 12.0 } else { TAB0 }, quake, pending: None, badge: String::new(), session_saved: false, session_sig: String::new(), session_at: Instant::now() })
         });
-        if !with_ui_raw(|u| u.open(&shell_argv(&args), cwd.as_deref())).unwrap_or(false) {
+        // Las pestañas de la última vez (si se abre sin orden y fuera del modo Quake) o una nueva.
+        let restored = !quake && args.is_empty() && with_ui_raw(sistema::restore_session).unwrap_or(false);
+        if !restored && !with_ui_raw(|u| u.open(&shell_argv(&args), cwd.as_deref())).unwrap_or(false) {
             process::exit(1);
         }
         msg![Id; cls("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", 0.5f64; f64, view; Id, sel("lucqaTick:\0"); Sel, NIL; Id, true; bool];
-        msg![(); win, "center"];
+        if !quake {
+            msg![(); win, "center"];
+        }
         msg![(); win, "makeKeyAndOrderFront:", NIL; Id];
         msg![(); app, "activateIgnoringOtherApps:", true; bool];
         msg![(); app, "run"];
@@ -2329,3 +3094,6 @@ mod tests {
         assert!(st.procs.iter().any(|p| p.pid == std::process::id() && p.mem > 0), "{:?}", st.summary());
     }
 }
+
+// Al final: usa las macros (`msg!`) y todo lo de arriba.
+mod sistema;

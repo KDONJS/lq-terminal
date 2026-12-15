@@ -108,7 +108,11 @@ pub fn all() -> (Vec<Opt>, usize) {
             key: "LUCQA_QUAKE_KEY",
             label: "Atajo del modo Quake",
             hint: "Atajo global que baja y sube lucqa-term --quake.",
-            kind: choices(&[("", "Win+º"), ("ctrl+º", "Ctrl+º"), ("ctrl+alt+t", "Ctrl+Alt+T"), ("win+f12", "Win+F12"), ("f12", "F12")]),
+            kind: if cfg!(windows) {
+                choices(&[("", "Win+º"), ("ctrl+º", "Ctrl+º"), ("ctrl+alt+t", "Ctrl+Alt+T"), ("win+f12", "Win+F12"), ("f12", "F12")])
+            } else {
+                choices(&[("", "Ctrl+º"), ("ctrl+alt+t", "Ctrl+⌥+T"), ("ctrl+space", "Ctrl+Espacio"), ("cmd+f12", "⌘+F12"), ("f12", "F12")])
+            },
         },
         Opt {
             key: "LUCQA_PASSTHROUGH",
@@ -125,14 +129,17 @@ pub fn all() -> (Vec<Opt>, usize) {
         Opt {
             key: "LUCQA_AGENT_NOTIFY",
             label: "Avisar cuando un agente termina",
-            hint: "Aviso de Windows si un agente de otra pestaña termina o te pide algo. Al pulsarlo, vas a esa pestaña.",
+            hint: if cfg!(windows) {
+                "Aviso de Windows si un agente de otra pestaña termina o te pide algo. Al pulsarlo, vas a esa pestaña."
+            } else {
+                "Aviso de macOS si un agente de otra pestaña termina o te pide algo. Al volver a lucqa-term, vas a esa pestaña."
+            },
             kind: choices(&[("", "Sí"), ("0", "No")]),
         },
     ];
-    // En macOS aún no hay modo Quake, sesión ni avisos del sistema, y no hay conhost.
-    // ponytail: se vuelven a mostrar cuando se porten.
+    // Fuera de Windows no hay conhost: la salida directa no tiene sentido.
     #[cfg(not(windows))]
-    let term: Vec<Opt> = term.into_iter().filter(|o| matches!(o.key, "LUCQA_FONT" | "LUCQA_FONT_SIZE")).collect();
+    let term: Vec<Opt> = term.into_iter().filter(|o| o.key != "LUCQA_PASSTHROUGH").collect();
     let n_term = term.len();
     let shell = [
         Opt {

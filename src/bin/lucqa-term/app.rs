@@ -71,6 +71,7 @@ const TIMER_SYNC: usize = 3; // salida sincronizada (2026): pintar igualmente si
 const TIMER_AGENT: usize = 4; // mira si los agentes que trabajaban han parado
 const TIMER_TIP: usize = 5; // el ratón lleva un rato sobre una pestaña: su ficha
 const TIMER_STATS: usize = 6; // ficha abierta: memoria y CPU al día
+const TIMER_SESSION: usize = 7; // guarda la sesión si cambió (por si se va la luz)
 const WM_APP_TRAY: u32 = WM_APP + 4; // el aviso de Windows (o su ícono) se pulsó o se fue
 const BUSY_DELAY: Duration = Duration::from_millis(1500);
 
@@ -353,6 +354,7 @@ struct App {
     rename: Option<Rename>,   // nombre de pestaña en edición
     tray: Option<agents::Tray>, // aviso de Windows pendiente
     tip: Option<usize>,       // ficha de la pestaña (id) bajo el ratón
+    session_sig: String,      // huella de la última sesión guardada
     ssh_hosts: Vec<String>,   // los del último menú SSH abierto
 }
 
@@ -583,6 +585,7 @@ impl App {
             }
             WM_TIMER if w == TIMER_SLIDE => self.slide_step(),
             WM_TIMER if w == TIMER_AGENT => self.agent_tick(),
+            WM_TIMER if w == TIMER_SESSION => self.autosave(),
             WM_TIMER if w == TIMER_TIP => {
                 unsafe { KillTimer(self.hwnd, TIMER_TIP) };
                 if let Some(BarHit::Tab(i) | BarHit::Close(i)) = self.bar_hover {
@@ -1795,6 +1798,16 @@ impl App {
     }
 
     // ------------------------------------------------------------ sesión
+
+    /// Cada pocos segundos: si las pestañas cambiaron (carpeta, nombre, agente…), se guarda
+    /// la sesión ya, sin esperar a cerrar la ventana.
+    fn autosave(&mut self) {
+        let sig = agents::signature(self.tabs.iter().map(|t| (t.cwd.as_deref(), t.title.as_str(), t.name.as_deref(), t.agent != agents::Agent::No)), self.active);
+        if sig != self.session_sig {
+            self.session_sig = sig;
+            self.save_session();
+        }
+    }
 
     /// Al cerrar la ventana: sus pestañas, para abrirlas igual la próxima vez.
     fn save_session(&mut self) {
@@ -3114,11 +3127,17 @@ pub fn main() {
             tray: None,
             tip: None,
             ssh_hosts: Vec::new(),
+            session_sig: String::new(),
         };
         // Sin una orden en la línea de comandos, las pestañas de la última vez.
         let restored = !quake && args.is_empty() && app.restore_session();
         if !restored && !app.new_tab() {
             return;
+        }
+        if !quake {
+            // La sesión se guarda también mientras se trabaja (si cambió): si se va la luz, al
+            // volver se recupera la última.
+            unsafe { SetTimer(app.hwnd, TIMER_SESSION, agents::AUTOSAVE_EVERY.as_millis() as u32, null()) };
         }
         if quake {
             if let Err(spec) = register_quake_key(hwnd) {
