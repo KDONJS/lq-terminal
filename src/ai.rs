@@ -12,6 +12,7 @@
 //! parezca una clave.
 
 use crate::term;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::io::{self, Write};
 use std::sync::mpsc;
@@ -330,6 +331,7 @@ fn read_hidden() -> Option<String> {
     r
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct Credential {
     flags: u32,
@@ -346,6 +348,7 @@ struct Credential {
     user: *const u16,
 }
 
+#[cfg(windows)]
 #[link(name = "advapi32")]
 extern "system" {
     fn CredReadW(target: *const u16, kind: u32, flags: u32, out: *mut *mut Credential) -> i32;
@@ -354,10 +357,12 @@ extern "system" {
     fn CredFree(p: *mut c_void);
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(windows)]
 fn cred_read() -> Option<String> {
     let mut p = std::ptr::null_mut();
     unsafe {
@@ -371,6 +376,7 @@ fn cred_read() -> Option<String> {
     }
 }
 
+#[cfg(windows)]
 fn cred_write(key: &str) -> bool {
     let (target, user) = (wide(CRED_TARGET), wide("lucqa"));
     let c = Credential {
@@ -390,20 +396,24 @@ fn cred_write(key: &str) -> bool {
     unsafe { CredWriteW(&c, 0) != 0 }
 }
 
+#[cfg(windows)]
 fn cred_delete() -> bool {
     unsafe { CredDeleteW(wide(CRED_TARGET).as_ptr(), 1, 0) != 0 }
 }
 
 // ---------------------------------------------------------------- WinHTTP
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;
 }
 
+#[cfg(windows)]
 type H = *mut c_void;
 
+#[cfg(windows)]
 /// POST con WinHTTP (cargado al momento). Devuelve (código HTTP, cuerpo).
 fn http_post(url: &str, headers: &str, body: &[u8]) -> Result<(u32, Vec<u8>), String> {
     let (secure, rest) = match url.split_once("://") {
@@ -489,6 +499,120 @@ fn http_post(url: &str, headers: &str, body: &[u8]) -> Result<(u32, Vec<u8>), St
         }
         result
     }
+}
+
+// ---------------------------------------------------------------- Unix
+
+/// Clave en el Llavero de macOS (`security`). Por `security -i` (órdenes por la entrada
+/// estándar) para que la clave no aparezca en la lista de procesos.
+#[cfg(target_os = "macos")]
+fn cred_read() -> Option<String> {
+    let o = std::process::Command::new("security")
+        .args(["find-generic-password", "-s", CRED_TARGET, "-a", "lucqa", "-w"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let k = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (o.status.success() && !k.is_empty()).then_some(k)
+}
+
+#[cfg(target_os = "macos")]
+fn cred_write(key: &str) -> bool {
+    if key.contains(['"', '\n', '\\']) {
+        return false;
+    }
+    security_stdin(&format!("add-generic-password -U -s \"{CRED_TARGET}\" -a lucqa -w \"{key}\"\n"))
+}
+
+#[cfg(target_os = "macos")]
+fn cred_delete() -> bool {
+    std::process::Command::new("security")
+        .args(["delete-generic-password", "-s", CRED_TARGET, "-a", "lucqa"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+fn security_stdin(cmds: &str) -> bool {
+    let Ok(mut c) = std::process::Command::new("security")
+        .arg("-i")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut i) = c.stdin.take() {
+        let _ = i.write_all(cmds.as_bytes());
+    }
+    c.wait().is_ok_and(|s| s.success())
+}
+
+/// En Linux: un archivo legible solo por el usuario (~/.config/lucqa/clave, permisos 0600).
+// ponytail: sin Secret Service (secret-tool); añadirlo si hace falta cifrado en reposo.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cred_file() -> std::path::PathBuf {
+    let base = env::var_os("XDG_CONFIG_HOME").map(Into::into).unwrap_or_else(|| std::path::Path::new(&crate::parse::home()).join(".config"));
+    base.join("lucqa").join("clave")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cred_read() -> Option<String> {
+    let k = std::fs::read_to_string(cred_file()).ok()?.trim().to_string();
+    (!k.is_empty()).then_some(k)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cred_write(key: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let p = cred_file();
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let _ = std::fs::remove_file(&p); // los permisos solo se fijan al crear
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&p)
+        .and_then(|mut f| f.write_all(key.as_bytes()))
+        .is_ok()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cred_delete() -> bool {
+    std::fs::remove_file(cred_file()).is_ok()
+}
+
+/// POST con `curl` (viene con macOS y casi todo Linux). Todo va por un archivo de
+/// configuración en la entrada estándar: así la clave no sale en la lista de procesos.
+#[cfg(unix)]
+fn http_post(url: &str, headers: &str, body: &[u8]) -> Result<(u32, Vec<u8>), String> {
+    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r");
+    let mut cfg = format!("url = \"{}\"\n", q(url));
+    for h in headers.split("\r\n").filter(|h| !h.is_empty()) {
+        cfg += &format!("header = \"{}\"\n", q(h));
+    }
+    cfg += &format!("data-binary = \"{}\"\n", q(&String::from_utf8_lossy(body)));
+    let mut c = std::process::Command::new("curl")
+        .args(["-sS", "--connect-timeout", "10", "--max-time", "120", "-K", "-", "-w", "\n%{http_code}"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("no se pudo lanzar curl: {e}"))?;
+    if let Some(mut i) = c.stdin.take() {
+        i.write_all(cfg.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let o = c.wait_with_output().map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).trim().trim_start_matches("curl: ").to_string());
+    }
+    let mut out = o.stdout;
+    let nl = out.iter().rposition(|&b| b == b'\n').ok_or("respuesta vacía")?;
+    let status = String::from_utf8_lossy(&out[nl + 1..]).trim().parse().map_err(|_| "respuesta sin código HTTP")?;
+    out.truncate(nl);
+    Ok((status, out))
 }
 
 // ---------------------------------------------------------------- JSON mínimo

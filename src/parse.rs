@@ -112,7 +112,11 @@ fn close_paren(c: &[char], from: usize) -> Option<usize> {
 }
 
 pub fn home() -> String {
-    env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into())
+    if cfg!(windows) {
+        env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into())
+    } else {
+        env::var("HOME").unwrap_or_else(|_| "/".into())
+    }
 }
 
 /// Variable de entorno o, si no existe, una de las dinámicas de cmd y de bash.

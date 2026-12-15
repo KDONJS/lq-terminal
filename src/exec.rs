@@ -6,6 +6,7 @@ use crate::shell::Shell;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, PipeReader, Read, Write};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -188,6 +189,7 @@ fn stage(sh: &mut Shell, cmd: &Cmd, is_last: bool, alone: bool, prev: Input, fee
     let detach = gui && alone && matches!(out, Out::Inherit);
     // Las apps de ventana y `start` salen del Job Object de la terminal: así, al cerrar
     // una pestaña de lucqa-term mueren los procesos de consola pero no tu editor.
+    #[cfg_attr(not(windows), allow(unused_variables))]
     let breakaway = gui || argv[0].eq_ignore_ascii_case("start");
     let spawned = (move || -> io::Result<(Child, Option<PipeReader>)> {
         c.stdin(input.into_stdio(feeders)?);
@@ -212,6 +214,7 @@ fn stage(sh: &mut Shell, cmd: &Cmd, is_last: bool, alone: bool, prev: Input, fee
         if let Some(f) = err {
             c.stderr(f);
         }
+        #[cfg(windows)]
         if breakaway {
             c.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
             match c.spawn() {
@@ -401,6 +404,7 @@ pub fn wild(p: &str, s: &str) -> bool {
     pi == p.len()
 }
 
+#[cfg(windows)]
 pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 /// Comandos internos de cmd.exe (no existen como .exe): los ejecuta cmd tal cual.
@@ -410,12 +414,13 @@ pub const CMD_INTERNALS: &[&str] = &[
     "goto", "shift", "setlocal", "endlocal", "prompt", "title", "path", "pushd", "popd", "echo", "set", "cls",
 ];
 
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn build_command(argv: &[String], raw: &[String]) -> Result<(Command, bool), String> {
     if let Some(p) = resolve(&argv[0]) {
         let gui = is_gui(&p);
-        let windows_find = p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("find"));
         let mut c = Command::new(&p);
-        if windows_find {
+        #[cfg(windows)]
+        if p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("find")) {
             // find.exe exige el texto entre comillas: find "hola" archivo.txt
             let mut quoted = false;
             for a in &raw[1..] {
@@ -426,11 +431,12 @@ fn build_command(argv: &[String], raw: &[String]) -> Result<(Command, bool), Str
                     c.arg(a);
                 }
             }
-        } else {
-            c.args(&argv[1..]);
+            return Ok((c, gui));
         }
+        c.args(&argv[1..]);
         return Ok((c, gui));
     }
+    #[cfg(windows)]
     if CMD_INTERNALS.iter().any(|n| n.eq_ignore_ascii_case(&argv[0])) {
         // A cmd le llega la orden como se escribió (sin comodines expandidos), entre
         // comillas externas con /s para que respete las internas.
@@ -462,6 +468,18 @@ pub fn pathext() -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
+pub fn resolve(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    // Un archivo (no carpeta) con algún permiso de ejecución.
+    let try_in = |p: PathBuf| fs::metadata(&p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).then_some(p);
+    if name.contains('/') {
+        return try_in(PathBuf::from(name));
+    }
+    env::split_paths(&env::var_os("PATH")?).find_map(|d| try_in(d.join(name)))
+}
+
+#[cfg(windows)]
 pub fn resolve(name: &str) -> Option<PathBuf> {
     let exts = pathext();
     let has_ext = Path::new(name)

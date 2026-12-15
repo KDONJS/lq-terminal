@@ -4,7 +4,6 @@ use crate::builtins::NAMES;
 use crate::exec::pathext;
 use crate::parse::home;
 use crate::shell::Shell;
-use std::os::windows::fs::MetadataExt;
 use std::sync::Mutex;
 use std::{env, fs};
 
@@ -418,7 +417,7 @@ fn paths(raw: &str, dirs_only: bool) -> Vec<(String, String)> {
             if !matches(&name, prefix) || (name.starts_with('.') && !prefix.starts_with('.')) {
                 return None;
             }
-            let dir = e.metadata().is_ok_and(|m| m.file_attributes() & 0x10 != 0);
+            let dir = e.metadata().is_ok_and(|m| m.is_dir());
             if dirs_only && !dir {
                 return None;
             }

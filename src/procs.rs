@@ -1,10 +1,12 @@
-//! ps y kill: procesos de Windows con la API Toolhelp (sin lanzar tasklist).
+//! ps y kill: en Windows con la API Toolhelp (sin lanzar tasklist); en Unix con `ps` y kill(2).
 
 use crate::builtins::{Io, R};
 use crate::term::{self, sgr};
 
+#[cfg(windows)]
 type H = *mut std::ffi::c_void;
 
+#[cfg(windows)]
 #[repr(C)]
 struct ProcessEntry {
     size: u32,
@@ -19,6 +21,7 @@ struct ProcessEntry {
     exe: [u16; 260],
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct MemCounters {
@@ -31,6 +34,7 @@ struct MemCounters {
     peak_private: usize,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> H;
@@ -40,7 +44,6 @@ extern "system" {
     fn TerminateProcess(h: H, code: u32) -> i32;
     fn CloseHandle(h: H) -> i32;
     fn K32GetProcessMemoryInfo(h: H, c: *mut MemCounters, size: u32) -> i32;
-    fn GetCurrentProcessId() -> u32;
 }
 
 struct Proc {
@@ -48,8 +51,57 @@ struct Proc {
     ppid: u32,
     threads: u32,
     name: String,
+    /// Memoria en KB si ya se conoce al listar (Unix: RSS).
+    mem: Option<usize>,
 }
 
+/// Procesos según `ps` (POSIX: está en macOS y Linux). Hilos: 0 (ps no los da igual en ambos).
+#[cfg(unix)]
+fn list() -> Vec<Proc> {
+    let Ok(o) = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,rss=,comm="]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let (pid, ppid, rss) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok());
+            let comm = it.collect::<Vec<_>>().join(" ");
+            let name = comm.rsplit('/').next().unwrap_or(&comm).to_string();
+            Some(Proc { pid, ppid, threads: 0, name, mem: rss })
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn memory(_pid: u32) -> Option<usize> {
+    None
+}
+
+#[cfg(unix)]
+extern "C" {
+    #[link_name = "kill"]
+    fn kill_pid(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn terminate(pid: u32) -> bool {
+    unsafe { kill_pid(pid as i32, 15 /* SIGTERM */) == 0 }
+}
+
+#[cfg(windows)]
+fn terminate(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(0x0001 /* terminar */, 0, pid);
+        let ok = !h.is_null() && TerminateProcess(h, 1) != 0;
+        if !h.is_null() {
+            CloseHandle(h);
+        }
+        ok
+    }
+}
+
+#[cfg(windows)]
 fn list() -> Vec<Proc> {
     let mut v = Vec::new();
     unsafe {
@@ -62,7 +114,7 @@ fn list() -> Vec<Proc> {
         let mut ok = Process32FirstW(snap, &mut e);
         while ok != 0 {
             let len = e.exe.iter().position(|&c| c == 0).unwrap_or(e.exe.len());
-            v.push(Proc { pid: e.pid, ppid: e.ppid, threads: e.threads, name: String::from_utf16_lossy(&e.exe[..len]) });
+            v.push(Proc { pid: e.pid, ppid: e.ppid, threads: e.threads, name: String::from_utf16_lossy(&e.exe[..len]), mem: None });
             ok = Process32NextW(snap, &mut e);
         }
         CloseHandle(snap);
@@ -70,6 +122,7 @@ fn list() -> Vec<Proc> {
     v
 }
 
+#[cfg(windows)]
 /// Memoria privada en KB (None si el proceso no deja consultarla, p. ej. del sistema).
 fn memory(pid: u32) -> Option<usize> {
     unsafe {
@@ -93,7 +146,7 @@ pub fn ps(a: &[String], t: &mut Io) -> R {
     v.sort_by_key(|p| (p.name.to_lowercase(), p.pid));
     let _ = writeln!(t.out, "{}", sgr("1", &format!("{:>7} {:>7} {:>5} {:>10}  NOMBRE", "PID", "PPID", "HILOS", "MEMORIA"), color));
     for p in &v {
-        let mem = memory(p.pid).map_or("-".to_string(), |k| format!("{:.1} MB", k as f64 / 1024.0));
+        let mem = p.mem.or_else(|| memory(p.pid)).map_or("-".to_string(), |k| format!("{:.1} MB", k as f64 / 1024.0));
         let _ = writeln!(t.out, "{:>7} {:>7} {:>5} {:>10}  {}", p.pid, p.ppid, p.threads, mem, p.name);
     }
     Ok(if v.is_empty() { 1 } else { 0 })
@@ -105,7 +158,7 @@ pub fn kill(a: &[String], t: &mut Io) -> R {
     if targets.is_empty() {
         return Err("uso: kill PID|nombre...".into());
     }
-    let me = unsafe { GetCurrentProcessId() };
+    let me = std::process::id();
     let procs = list();
     let mut code = 0;
     for target in targets {
@@ -125,15 +178,7 @@ pub fn kill(a: &[String], t: &mut Io) -> R {
             code = 1;
         }
         for p in victims {
-            let ok = unsafe {
-                let h = OpenProcess(0x0001 /* terminar */, 0, p.pid);
-                let ok = !h.is_null() && TerminateProcess(h, 1) != 0;
-                if !h.is_null() {
-                    CloseHandle(h);
-                }
-                ok
-            };
-            if ok {
+            if terminate(p.pid) {
                 let _ = writeln!(t.out, "terminado {} ({})", p.name, p.pid);
             } else {
                 let _ = writeln!(t.err, "kill: {} ({}): acceso denegado", p.name, p.pid);

@@ -8,7 +8,6 @@ use crate::term::{self, sgr};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -250,9 +249,9 @@ fn walk_files(dir: &Path, out: &mut Vec<String>) {
         let name = e.file_name().to_string_lossy().into_owned();
         let Ok(md) = e.metadata() else { continue };
         let p = e.path();
-        if md.file_attributes() & 0x10 != 0 {
+        if md.is_dir() {
             // carpetas ocultas (.git, .cargo...) y enlaces: se saltan
-            if !name.starts_with('.') && md.file_attributes() & 0x400 == 0 {
+            if !name.starts_with('.') && crate::builtins::attrs(&md) & 0x400 == 0 {
                 walk_files(&p, out);
             }
         } else {
@@ -525,7 +524,7 @@ pub fn find(a: &[String], t: &mut Io) -> R {
                 return Ok(130);
             }
             let md = fs::symlink_metadata(&path);
-            let is_dir = md.as_ref().is_ok_and(|m| m.file_attributes() & 0x10 != 0);
+            let is_dir = md.as_ref().is_ok_and(|m| m.is_dir());
             let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone());
             let ok_kind = match kind.as_deref() {
                 Some("d") => is_dir,
@@ -537,7 +536,7 @@ pub fn find(a: &[String], t: &mut Io) -> R {
                 let s = path.display().to_string();
                 done(out(t, &if is_dir { sgr("1;34", &s, color) } else { s }))?;
             }
-            let reparse = md.as_ref().is_ok_and(|m| m.file_attributes() & 0x400 != 0);
+            let reparse = md.as_ref().is_ok_and(|m| crate::builtins::attrs(m) & 0x400 != 0);
             if is_dir && depth < maxd && !reparse {
                 if let Ok(rd) = fs::read_dir(&path) {
                     let mut kids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
