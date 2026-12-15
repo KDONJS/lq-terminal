@@ -1,10 +1,10 @@
 # Portar lq-terminal a macOS y Linux
 
-Traspaso para empezar el trabajo en el Mac. Hoy todo el proyecto es **solo Windows**: compila
+Empezar el trabajo en el Mac. Hoy todo el proyecto es **solo Windows**: compila
 con `x86_64-pc-windows-msvc` y llama a la API de Windows a mano (FFI a `kernel32`, `user32`,
 `gdi32`…), sin crates. La web ya anuncia "macOS y Linux, más adelante".
 
-## Cómo empezar en el Mac
+## Empezar en el Mac
 
 ```sh
 git clone https://github.com/KDONJS/lq-terminal && cd lq-terminal
