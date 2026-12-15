@@ -3137,7 +3137,7 @@ pub fn main() {
         if !quake {
             // La sesión se guarda también mientras se trabaja (si cambió): si se va la luz, al
             // volver se recupera la última.
-            unsafe { SetTimer(app.hwnd, TIMER_SESSION, agents::AUTOSAVE_EVERY.as_millis() as u32, null()) };
+            SetTimer(app.hwnd, TIMER_SESSION, agents::AUTOSAVE_EVERY.as_millis() as u32, null());
         }
         if quake {
             if let Err(spec) = register_quake_key(hwnd) {

@@ -249,7 +249,7 @@ fn walk_files(dir: &Path, out: &mut Vec<String>) {
         let name = e.file_name().to_string_lossy().into_owned();
         let Ok(md) = e.metadata() else { continue };
         let p = e.path();
-        if md.is_dir() {
+        if is_dir_entry(&md, &p) {
             // carpetas ocultas (.git, .cargo...) y enlaces: se saltan
             if !name.starts_with('.') && crate::builtins::attrs(&md) & 0x400 == 0 {
                 walk_files(&p, out);
@@ -258,6 +258,14 @@ fn walk_files(dir: &Path, out: &mut Vec<String>) {
             out.push(display(&p));
         }
     }
+}
+
+/// ¿Es una carpeta, contando los enlaces a carpetas (que luego no se recorren)? Con
+/// metadatos sin seguir el enlace: en Windows una unión o un enlace a carpeta lleva el
+/// atributo de carpeta (pero `is_dir()` es falso); en Unix se mira a dónde apunta.
+fn is_dir_entry(md: &fs::Metadata, p: &Path) -> bool {
+    let a = crate::builtins::attrs(md);
+    a & 0x10 != 0 || (a & 0x400 != 0 && p.is_dir())
 }
 
 fn display(p: &Path) -> String {
@@ -524,7 +532,7 @@ pub fn find(a: &[String], t: &mut Io) -> R {
                 return Ok(130);
             }
             let md = fs::symlink_metadata(&path);
-            let is_dir = md.as_ref().is_ok_and(|m| m.is_dir());
+            let is_dir = md.as_ref().is_ok_and(|m| is_dir_entry(m, &path));
             let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone());
             let ok_kind = match kind.as_deref() {
                 Some("d") => is_dir,

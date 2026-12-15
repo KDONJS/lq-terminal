@@ -145,14 +145,14 @@ pub fn install_ctrl_handler() {
 }
 
 /// Modo de entrada de la consola, o None si stdin no es una consola (pipe, archivo).
-pub fn input_mode() -> Option<u32> {
+pub fn input_mode() -> Option<Mode> {
     let mut m = 0;
     let ok = unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut m) };
     (ok != 0).then_some(m)
 }
 
 /// Restaura el modo de entrada (algunos programas lo dejan alterado al salir).
-pub fn set_input_mode(mode: u32) {
+pub fn set_input_mode(mode: Mode) {
     unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode) };
 }
 
@@ -185,7 +185,7 @@ pub fn set_title(title: &str) {
 
 /// Pone la entrada en modo crudo (sin eco, sin línea, Ctrl+C como tecla) y devuelve el
 /// modo anterior para restaurarlo.
-pub fn raw_input() -> Option<u32> {
+pub fn raw_input() -> Option<Mode> {
     let old = input_mode()?;
     // fuera: procesado (1), línea (2), eco (4), ventana (8), ratón (0x10), VT (0x200)
     set_input_mode(old & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x200));
