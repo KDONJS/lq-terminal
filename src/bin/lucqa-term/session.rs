@@ -34,12 +34,22 @@ pub fn save(tabs: &[Saved], active: usize) {
     for t in tabs {
         out += &format!("pestaña={}\t{}\t{}\n", clean(&t.cwd), clean(t.name.as_deref().unwrap_or("")), clean(t.run.as_deref().unwrap_or("")));
     }
-    // Atómico: primero un archivo aparte y luego se renombra. Si se va la luz a mitad, queda
-    // la sesión anterior entera, nunca una a medias.
+    // Atómico: primero un archivo aparte, forzado al disco (`sync_all`: si se va la luz, el
+    // sistema podría tenerlo aún en caché), y luego se renombra. Así un corte nunca deja una
+    // sesión a medias ni vacía: queda la anterior o la nueva, entera.
     let path = session_path();
     let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, out).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+    let written = fs::File::create(&tmp).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()
+    });
+    if written.is_ok() && fs::rename(&tmp, &path).is_ok() {
+        // En Unix el renombrado vive en la carpeta: también se fuerza al disco.
+        #[cfg(unix)]
+        if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
+            let _ = dir.sync_all();
+        }
     }
 }
 
