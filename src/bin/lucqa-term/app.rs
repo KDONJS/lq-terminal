@@ -1,5 +1,6 @@
 //! La app de Windows: ventana Win32 + GDI + ConPTY.
 
+use crate::status::{status_of, strip_status, tab_label};
 use crate::{agents, gdip, links, menu, opts, ssh, taskbar, vt};
 use crate::pty::Pty;
 use std::cell::RefCell;
@@ -2823,29 +2824,6 @@ fn agent_dot(t: &Tab) -> Option<u32> {
 
 /// Largo máximo del nombre de una pestaña.
 const RENAME_MAX: usize = 60;
-
-/// El indicador de estado con el que empieza un título, si lo hay: la ruedita de Claude Code
-/// (◐ ◓ ◑ ◒, ⠂ ⠐… mientras trabaja; ✳ al terminar) o lo que use otro agente: una primera
-/// palabra de uno o dos símbolos que no son letras ni ASCII.
-fn status_of(title: &str) -> Option<&str> {
-    let tok = title.trim_start().split(' ').next()?;
-    let n = tok.chars().count();
-    (n > 0 && n <= 2 && tok.chars().all(|c| !c.is_ascii() && !c.is_alphanumeric())).then_some(tok)
-}
-
-/// El título sin su indicador de estado.
-fn strip_status(title: &str) -> &str {
-    match status_of(title) {
-        Some(g) => title.trim_start()[g.len()..].trim_start(),
-        None => title,
-    }
-}
-
-/// Lo que se ve en la pestaña: el título sin el "lucqa" del principio (ya está el gatito).
-fn tab_label(title: &str) -> &str {
-    let t = title.trim();
-    t.strip_prefix("lucqa").map(str::trim).filter(|r| !r.is_empty()).unwrap_or(t)
-}
 
 /// Rellena con un COLORREF.
 pub fn fill(dc: isize, r: &RECT, color: u32) {

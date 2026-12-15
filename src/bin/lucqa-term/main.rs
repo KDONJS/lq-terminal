@@ -11,6 +11,7 @@
 #[path = "../../glyphs.rs"]
 mod glyphs;
 mod pty;
+mod status;
 mod vt;
 #[path = "../../width.rs"]
 mod width;
@@ -25,9 +26,7 @@ mod gdip;
 mod links;
 #[cfg(windows)]
 mod menu;
-#[cfg(windows)]
 mod opts;
-#[cfg(windows)]
 #[path = "../../ssh.rs"]
 #[allow(dead_code)] // la terminal solo usa los servidores de config
 mod ssh;

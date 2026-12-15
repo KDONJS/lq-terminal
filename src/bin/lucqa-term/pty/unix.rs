@@ -36,7 +36,12 @@ extern "C" {
     fn chdir(path: *const u8) -> i32;
     fn execvp(file: *const u8, argv: *const *const u8) -> i32;
     fn _exit(code: i32) -> !;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn tcgetpgrp(fd: i32) -> i32;
 }
+
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
 
 pub struct Pty {
     pub pid: i32,
@@ -70,6 +75,9 @@ impl Pty {
                 _exit(127);
             }
         }
+        // Que las shells de las pestañas siguientes (y lo que lancen) no hereden esta terminal:
+        // al cerrar la pestaña, nadie más la tendría abierta y lo suyo recibe SIGHUP.
+        unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
         Ok(Pty { pid, fd, status: AtomicI32::new(-1) })
     }
 
@@ -116,6 +124,12 @@ impl Pty {
         code
     }
 
+    /// ¿Tiene la terminal la propia shell (su grupo de procesos está en primer plano)? Con
+    /// control de trabajos (zsh, bash), una orden en marcha tiene su propio grupo.
+    pub fn shell_in_foreground(&self) -> bool {
+        unsafe { tcgetpgrp(self.fd) == self.pid }
+    }
+
     pub fn alive(&self) -> bool {
         self.status.load(Ordering::Relaxed) < 0 && unsafe { kill(self.pid, 0) } == 0
     }
@@ -128,5 +142,20 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         unsafe { close(self.fd) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La terminal de una pestaña no se hereda en lo que lancen las demás (FD_CLOEXEC).
+    #[test]
+    fn master_closes_on_exec() {
+        const F_GETFD: i32 = 1;
+        let p = Pty::spawn(&["/bin/sh".into(), "-c".into(), "sleep 1".into()], 80, 24, None).unwrap();
+        assert_eq!(unsafe { fcntl(p.fd, F_GETFD) } & FD_CLOEXEC, FD_CLOEXEC);
+        p.kill();
+        p.wait_exit();
     }
 }

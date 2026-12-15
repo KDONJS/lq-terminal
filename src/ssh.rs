@@ -5,9 +5,16 @@
 use std::path::{Path, PathBuf};
 use std::fs;
 
+/// La carpeta del usuario. Propia (no la de `parse`): este archivo lo incluye también
+/// lucqa-term, que no tiene ese módulo.
+fn home() -> String {
+    let (var, fallback) = if cfg!(windows) { ("USERPROFILE", "C:\\") } else { ("HOME", "/") };
+    std::env::var(var).unwrap_or_else(|_| fallback.into())
+}
+
 /// `~/.ssh` (en Windows `%USERPROFILE%\.ssh`)
 pub fn dir() -> PathBuf {
-    PathBuf::from(crate::parse::home()).join(".ssh")
+    PathBuf::from(home()).join(".ssh")
 }
 
 /// Servidores con nombre de `~/.ssh/config`, en el orden del archivo (sin comodines).
@@ -71,7 +78,7 @@ fn read_config(path: &Path, v: &mut Vec<String>, depth: u8) {
 /// `Include` admite `~`, rutas relativas a `~/.ssh` y comodines en el nombre del archivo.
 fn expand_include(pat: &str) -> Vec<PathBuf> {
     let pat = match pat.strip_prefix('~') {
-        Some(r) => format!("{}{r}", crate::parse::home()),
+        Some(r) => format!("{}{r}", home()),
         None => pat.to_string(),
     };
     let p = PathBuf::from(&pat);

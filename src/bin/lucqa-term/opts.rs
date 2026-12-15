@@ -1,13 +1,21 @@
-//! Opciones: lo que hay en ▾ → Opciones (Ctrl+,) y el archivo %USERPROFILE%\.lucqa_opciones.
+//! Opciones: lo que hay en ▾ → Opciones (Ctrl+, / ⌘,) y el archivo ~/.lucqa_opciones.
 //!
 //! Cada opción es una variable LUCQA_… de las de siempre. El archivo guarda solo las que no
 //! están en su valor por defecto; al arrancar, la terminal las pone en su entorno, así que
 //! también las hereda la shell de cada pestaña nueva (tema, íconos…) sin tocar lucqa.exe.
 
+#[cfg(windows)]
 use crate::win::*;
 use std::env;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::path::PathBuf;
+
+/// Tamaño de letra por defecto (puntos).
+#[cfg(windows)]
+pub const FONT_PT: i32 = crate::app::FONT_PT;
+#[cfg(not(windows))]
+pub const FONT_PT: i32 = 13;
 
 pub enum Kind {
     /// (valor guardado, texto que se ve); "" es el valor por defecto.
@@ -45,6 +53,7 @@ impl Opt {
     }
 
     /// El valor que queda al moverse `d` pasos (las listas dan la vuelta, los números no).
+    #[cfg_attr(not(windows), allow(dead_code))] // el menú dibujado de Windows (flechas ← →)
     fn stepped(&self, d: i32) -> String {
         match &self.kind {
             Kind::Choice(list) => {
@@ -69,12 +78,25 @@ pub fn all() -> (Vec<Opt>, usize) {
         fonts.push((font.clone(), font.clone())); // elegida a mano (o una variante de grosor)
     }
     let term = vec![
-        Opt { key: "LUCQA_FONT", label: "Fuente", hint: "Las de ancho fijo instaladas (Automática: Cascadia Mono o Consolas). Se aplica al momento.", kind: Kind::Choice(fonts) },
+        Opt {
+            key: "LUCQA_FONT",
+            label: "Fuente",
+            hint: if cfg!(windows) {
+                "Las de ancho fijo instaladas (Automática: Cascadia Mono o Consolas). Se aplica al momento."
+            } else {
+                "Las de ancho fijo instaladas (Automática: Menlo). Se aplica al momento."
+            },
+            kind: Kind::Choice(fonts),
+        },
         Opt {
             key: "LUCQA_FONT_SIZE",
             label: "Tamaño de letra",
-            hint: "Ctrl++ y Ctrl+- lo cambian solo hasta cerrar; Ctrl+0 vuelve a este.",
-            kind: Kind::Num { min: 6, max: 40, step: 1, def: crate::app::FONT_PT, unit: " pt" },
+            hint: if cfg!(windows) {
+                "Ctrl++ y Ctrl+- lo cambian solo hasta cerrar; Ctrl+0 vuelve a este."
+            } else {
+                "⌘+ y ⌘- lo cambian solo hasta cerrar; ⌘0 vuelve a este."
+            },
+            kind: Kind::Num { min: 6, max: 40, step: 1, def: FONT_PT, unit: " pt" },
         },
         Opt {
             key: "LUCQA_QUAKE_HEIGHT",
@@ -107,6 +129,10 @@ pub fn all() -> (Vec<Opt>, usize) {
             kind: choices(&[("", "Sí"), ("0", "No")]),
         },
     ];
+    // En macOS aún no hay modo Quake, sesión ni avisos del sistema, y no hay conhost.
+    // ponytail: se vuelven a mostrar cuando se porten.
+    #[cfg(not(windows))]
+    let term: Vec<Opt> = term.into_iter().filter(|o| matches!(o.key, "LUCQA_FONT" | "LUCQA_FONT_SIZE")).collect();
     let n_term = term.len();
     let shell = [
         Opt {
@@ -140,7 +166,8 @@ pub fn all() -> (Vec<Opt>, usize) {
 // ---------------------------------------------------------------- archivo
 
 pub fn path() -> PathBuf {
-    PathBuf::from(env::var("USERPROFILE").unwrap_or_default()).join(".lucqa_opciones")
+    let (var, fallback) = if cfg!(windows) { ("USERPROFILE", "C:\\") } else { ("HOME", "/") };
+    PathBuf::from(env::var(var).unwrap_or_else(|_| fallback.into())).join(".lucqa_opciones")
 }
 
 /// Al arrancar: las opciones guardadas pasan al entorno (y mandan sobre las del sistema).
@@ -160,7 +187,12 @@ pub fn load() {
 /// El resto del archivo (comentarios, otras variables) se respeta.
 fn save(key: &str, value: &str) {
     let p = path();
-    let old = std::fs::read_to_string(&p).unwrap_or_else(|_| "# Opciones de lucqa-term: las cambia ▾ → Opciones (Ctrl+, en la terminal).\n".into());
+    let old = std::fs::read_to_string(&p).unwrap_or_else(|_| if cfg!(windows) {
+        "# Opciones de lucqa-term: las cambia ▾ → Opciones (Ctrl+, en la terminal).\n"
+    } else {
+        "# Opciones de lucqa-term: las cambia ▾ → Opciones (⌘, en la terminal).\n"
+    }
+    .into());
     let mut out = String::new();
     let mut done = false;
     for line in old.lines() {
@@ -181,19 +213,21 @@ fn save(key: &str, value: &str) {
 }
 
 /// Mueve la opción `d` pasos; devuelve su variable para aplicarla.
+#[cfg_attr(not(windows), allow(dead_code))] // el menú dibujado de Windows (flechas ← →)
 pub fn change(o: &Opt, d: i32) -> &'static str {
     set(o.key, &o.stepped(d));
     o.key
 }
 
 /// Vuelve la opción a su valor por defecto.
+#[cfg_attr(not(windows), allow(dead_code))] // el menú dibujado de Windows (flechas ← →)
 pub fn reset(o: &Opt) -> &'static str {
     set(o.key, "");
     o.key
 }
 
 /// Cambia la opción en el entorno de la terminal (lo heredan las pestañas nuevas) y en el archivo.
-fn set(key: &str, value: &str) {
+pub fn set(key: &str, value: &str) {
     if value.is_empty() {
         env::remove_var(key);
     } else {
@@ -205,8 +239,10 @@ fn set(key: &str, value: &str) {
 // ---------------------------------------------------------------- fuentes instaladas
 
 /// (fuentes de ancho fijo, familias con juego de caracteres chino, japonés o coreano)
+#[cfg(windows)]
 type FontLists = (Vec<String>, Vec<String>);
 
+#[cfg(windows)]
 unsafe extern "system" fn on_font(lf: *const LOGFONTW, _tm: *const c_void, kind: u32, l: isize) -> i32 {
     let (mono, cjk) = &mut *(l as *mut FontLists);
     let lf = &*lf;
@@ -225,6 +261,7 @@ unsafe extern "system" fn on_font(lf: *const LOGFONTW, _tm: *const c_void, kind:
 /// Fuentes de ancho fijo instaladas, por orden alfabético. Sin las variantes de grosor
 /// («Cascadia Code Light» ya es «Cascadia Code») ni las de Asia oriental (MS Gothic, SimSun…),
 /// que son de ancho fijo pero no están hechas para código.
+#[cfg(windows)]
 pub fn mono_fonts() -> Vec<String> {
     let mut lists: FontLists = (Vec::new(), Vec::new());
     unsafe {
@@ -240,5 +277,51 @@ pub fn mono_fonts() -> Vec<String> {
     };
     let mut out: Vec<String> = mono.iter().filter(|f| !variant(f) && !cjk.contains(f) && !f.starts_with("SimSun")).cloned().collect();
     out.sort_by_key(|f| f.to_lowercase());
+    out
+}
+
+/// macOS: las familias instaladas cuya fuente es de ancho fijo (CoreText).
+#[cfg(target_os = "macos")]
+pub fn mono_fonts() -> Vec<String> {
+    use std::ffi::{c_void, CStr};
+    type Id = *mut c_void;
+    #[link(name = "CoreText", kind = "framework")]
+    extern "C" {
+        fn CTFontManagerCopyAvailableFontFamilyNames() -> Id;
+        fn CTFontCreateWithName(name: Id, size: f64, m: *const c_void) -> Id;
+        fn CTFontGetSymbolicTraits(f: Id) -> u32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(a: Id) -> isize;
+        fn CFArrayGetValueAtIndex(a: Id, i: isize) -> Id;
+        fn CFStringGetCString(s: Id, buf: *mut i8, len: isize, enc: u32) -> bool;
+        fn CFRelease(p: Id);
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let names = CTFontManagerCopyAvailableFontFamilyNames();
+        for i in 0..CFArrayGetCount(names) {
+            let n = CFArrayGetValueAtIndex(names, i);
+            let mut buf = [0i8; 256];
+            if !CFStringGetCString(n, buf.as_mut_ptr(), 256, 0x0800_0100 /* UTF-8 */) {
+                continue;
+            }
+            let name = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue; // las ocultas del sistema
+            }
+            let f = CTFontCreateWithName(n, 12.0, std::ptr::null());
+            if !f.is_null() {
+                if CTFontGetSymbolicTraits(f) & (1 << 10) != 0 {
+                    out.push(name); // kCTFontMonoSpaceTrait
+                }
+                CFRelease(f);
+            }
+        }
+        CFRelease(names);
+    }
+    out.sort_by_key(|f| f.to_lowercase());
+    out.dedup();
     out
 }

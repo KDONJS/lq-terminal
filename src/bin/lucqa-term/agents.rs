@@ -15,31 +15,12 @@ use crate::win::*;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 use std::{env, fs};
 
 // ---------------------------------------------------------------- estado del agente
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Agent {
-    No,      // no se ha visto un agente (o ya salió)
-    Working, // el símbolo del título se anima
-    Waiting, // pidió algo: campanita o notificación
-    Done,    // el símbolo dejó de animarse
-}
-
-/// Sin que el símbolo cambie durante este tiempo, el agente ha parado.
-pub const IDLE_AFTER: Duration = Duration::from_millis(2500);
-
-/// "hace 2 min", "hace 30 s"…
-pub fn ago(t: Instant) -> String {
-    let s = t.elapsed().as_secs();
-    match s {
-        0..=59 => format!("{s} s"),
-        60..=3599 => format!("{} min", s / 60),
-        _ => format!("{} h {} min", s / 3600, s / 60 % 60),
-    }
-}
+pub use crate::status::{ago, mb, Agent, Proc, Stats, IDLE_AFTER};
 
 // ---------------------------------------------------------------- procesos de una pestaña
 
@@ -69,21 +50,6 @@ extern "system" {
 
 const QUERY_LIMITED: u32 = 0x1000;
 const VM_READ: u32 = 0x0010;
-
-pub struct Proc {
-    pub pid: u32,
-    pub name: String,
-    pub mem: u64,
-}
-
-/// Una foto de los procesos de una pestaña.
-pub struct Stats {
-    pub procs: Vec<Proc>,
-    pub mem: u64,
-    pub cpu: Option<f32>, // % de toda la máquina desde la foto anterior
-    cpu_time: i64,
-    at: Instant,
-}
 
 pub fn pid_of(process: HANDLE) -> u32 {
     unsafe { GetProcessId(process) }
@@ -152,28 +118,6 @@ pub fn stats(job: HANDLE, prev: Option<&Stats>) -> Stats {
         (dt > 2_000_000.0).then(|| ((cpu_time - p.cpu_time).max(0) as f64 / (dt * n) * 100.0) as f32)
     });
     Stats { procs, mem, cpu, cpu_time, at }
-}
-
-impl Stats {
-    /// Procesos que no son la shell: con la shell esperando órdenes, son los que quedaron
-    /// vivos de lo que se ejecutó (servidores MCP, `npm run dev` olvidados…).
-    pub fn others(&self, shell: u32) -> Vec<&Proc> {
-        self.procs.iter().filter(|p| p.pid != shell).collect()
-    }
-
-    pub fn summary(&self) -> String {
-        let n = self.procs.len();
-        let mut s = format!("{} · {n} {}", mb(self.mem), if n == 1 { "proceso" } else { "procesos" });
-        if let Some(c) = self.cpu {
-            s += &format!(" · CPU {}", if c < 1.0 && c > 0.0 { "<1 %".into() } else { format!("{:.0} %", c) });
-        }
-        s
-    }
-}
-
-pub fn mb(bytes: u64) -> String {
-    let m = bytes as f64 / 1048576.0;
-    if m >= 1024.0 { format!("{:.1} GB", m / 1024.0).replace('.', ",") } else { format!("{m:.0} MB") }
 }
 
 /// Termina procesos de una pestaña (pedido desde su menú).
