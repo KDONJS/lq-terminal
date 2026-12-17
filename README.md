@@ -111,6 +111,9 @@ que lo vieras.
   estás escribiendo; `⌘`+clic abre rutas (`src/main.rs:42:7`) y URLs; buscar con `⌘F`;
   saltar entre órdenes con `⌘↑`/`⌘↓`; soltar archivos escribe sus rutas y pegar una
   imagen la guarda como PNG y pega su ruta;
+- **paneles** (`⌘D`, `⌘⇧D`), la **lista de agentes** (`⌘⇧B`) y la **paleta de órdenes**
+  (`⌘⇧P`), con los atajos de macOS (como iTerm2 para los paneles). *Recién llegados a
+  macOS: aún sin probar en un Mac de verdad*;
 - [modo Quake](#modo-quake-lucqa-term---quake) con un atajo global (`Ctrl+º`);
 - colores de 24 bits, logos del prompt y separadores powerline, y el
   [modo de prueba](#pruebas-de-punta-a-punta).
@@ -131,6 +134,12 @@ Los atajos son los de macOS:
 | Opciones                  | `⌘,`                                     | `Ctrl+,`                        |
 | Buscar en lo que salió    | `⌘F`; `⌘G` / `⌘⇧G` siguiente / anterior  | `Ctrl+Shift+F`                  |
 | Saltar entre órdenes      | `⌘↑` / `⌘↓`                              | `Ctrl+Shift+↑` / `Ctrl+Shift+↓` |
+| Ir al agente que te necesita | `⌘⇧A`                                 | `Ctrl+Shift+A`                  |
+| Lista de agentes          | `⌘⇧B`                                    | `Ctrl+Shift+B`                  |
+| Paleta de órdenes         | `⌘⇧P`                                    | `Ctrl+Shift+P`                  |
+| Dividir a la derecha / abajo | `⌘D` / `⌘⇧D`                          | `Alt+Shift++` / `Alt+Shift+-`   |
+| Cambiar de panel          | `⌘⌥` + flechas, o un clic                | `Alt` + flechas, o un clic      |
+| Cerrar el panel activo    | `⌘W`                                     | `Ctrl+Shift+W`                  |
 | Abrir rutas y URLs        | `⌘`+clic                                 | `Ctrl`+clic                     |
 | Zoom con el ratón         | `⌘`+rueda o pellizco en el trackpad      | `Ctrl`+rueda                    |
 | Modo Quake                | `Ctrl+º` (`LUCQA_QUAKE_KEY`)             | `Win+º`                         |
@@ -233,13 +242,17 @@ Con la versión nueva en `Cargo.toml` ya en `master`:
 | Pegar una captura              | `Win+Shift+S` (o `Impr Pant`) y luego `Ctrl+V`: se guarda como PNG y se pega su ruta |
 | Desplazarse por el historial   | rueda del ratón, `Shift+RePág` / `Shift+AvPág`          |
 | Zoom                           | `Ctrl` + rueda, `Ctrl` `+` / `-`, `Ctrl+0` restablece   |
-| Pestañas                       | `+` o `Ctrl+Shift+T` nueva (en la misma carpeta), `×`, clic central o `Ctrl+Shift+W` cierra, `Ctrl+Tab` / `Ctrl+Shift+Tab` cambian; arrastrar una pestaña la mueve; clic derecho: cambiar nombre, cerrar esta o las demás |
+| Pestañas                       | `+` o `Ctrl+Shift+T` nueva (en la misma carpeta), `×`, clic central o `Ctrl+Shift+W` cierra (con varios paneles, el activo), `Ctrl+Tab` / `Ctrl+Shift+Tab` cambian; arrastrar una pestaña la mueve; clic derecho: cambiar nombre, cerrar esta o las demás |
 | Nombre de una pestaña          | doble clic en ella (o clic derecho / `▾` → *Cambiar nombre*), escribir y `Enter`; `Esc` cancela y vacío vuelve al automático. El estado que el programa pone al principio del título (la ruedita de Claude Code mientras trabaja, `✳` al terminar) se sigue viendo delante del nombre |
-| Menú `▾`                       | todas las acciones con su atajo: nueva/cerrar pestaña, SSH, buscar, copiar, pegar, tamaño de letra y el submenú *Opciones* |
+| Menú `▾`                       | todas las acciones con su atajo: nueva/cerrar pestaña, SSH, ir al agente que te necesita, lista de agentes, paleta, dividir en paneles, buscar, copiar, pegar, tamaño de letra y el submenú *Opciones* |
 | Opciones                       | `Ctrl+,` o `▾` → *Opciones* (submenú, ver abajo)        |
 | Buscar en lo que salió         | `Ctrl+Shift+F`, escribir; `Enter`/`F3`/`↑` más antiguo, `Shift+Enter`/`↓` más nuevo, `Esc` cierra |
 | Abrir rutas y URLs             | `Ctrl` + clic (se subrayan al pasar con `Ctrl`): `https://…`, `src\main.rs:42:7`, `Program.cs(42,7)`, carpetas |
 | Saltar entre órdenes           | `Ctrl+Shift+↑` / `Ctrl+Shift+↓`: al prompt anterior / siguiente |
+| Ir al agente que te necesita   | `Ctrl+Shift+A`: a la siguiente pestaña (o panel) que pide algo (o que terminó sin verse) |
+| Paneles                        | `Alt+Shift++` divide a la derecha y `Alt+Shift+-` abajo (en la misma carpeta); `Alt+flechas` o un clic cambian de panel; arrastrar la raya entre dos los redimensiona; `Ctrl+Shift+W` cierra el activo |
+| Lista de agentes               | `Ctrl+Shift+B` (o `▾`, u *Opciones*): a la izquierda, los agentes de todas las pestañas y paneles, por grupos; un clic va a él |
+| Paleta de órdenes              | `Ctrl+Shift+P`: escribe y salen las órdenes que encajan (sin tildes ni mayúsculas) y las pestañas por su nombre; `↑`/`↓` eligen, `Enter` ejecuta, `Esc` cierra |
 | Soltar archivos                | arrastrarlos a la ventana escribe sus rutas (con comillas si llevan espacios) |
 | Fuente                         | en *Opciones*, o `LUCQA_FONT="JetBrains Mono"`, `LUCQA_FONT_SIZE=12` (si no: Cascadia Mono o Consolas, 11 pt) |
 
@@ -319,6 +332,27 @@ Con la versión nueva en `Cargo.toml` ya en `master`:
   que lo vieras (se quita al mirar la pestaña). Con un agente abierto ya no sale el amarillo
   de "orden en marcha", que con Claude Code estaba siempre. El botón de la barra de tareas
   sigue a la pestaña activa: ocupado, amarillo si te necesita, nada si terminó.
+- **Programas que dicen su estado:** un agente (o un script) que mande `OSC 7501`, el
+  *Program Status Protocol* de [herdr](https://herdr.dev/core/), manda sobre lo que se
+  deduce del título: `printf '\e]7501;state=blocked:app=mi-agente\e\\'`. Estados
+  `working` (azul), `blocked` o `error` (ámbar, te necesita), `done` (verde), `idle` y
+  `clear` (vuelve a deducirlo del título); además `kind=permission|question|auth` y
+  `msg=<base64>`, que salen en el aviso. Al volver el prompt de lucqa se olvida.
+- **Ir al agente que te necesita:** `Ctrl+Shift+A` (`⌘⇧A` en macOS, o `▾` → *Ir al
+  agente que te necesita*) va a la siguiente pestaña (o panel) que pide algo; si no hay, a
+  la que terminó sin que la vieras. Pulsado otra vez, recorre las demás.
+- **Lista de agentes** (`Ctrl+Shift+B`; `⌘⇧B` en macOS): una columna a la izquierda con todos
+  los agentes de todas las pestañas y paneles, en cuatro grupos por urgencia: *te
+  necesitan*, *terminaron sin que los vieras*, *trabajando* y *parados*. Cada estado tiene
+  su color y además su forma y su palabra (rombo con «!», visto, medio círculo, aro), así
+  que no depende solo del color. Cada fila dice la pestaña, el agente (`claude`, `codex`…
+  o el `app=` de `OSC 7501`) y desde cuándo; un clic lleva a él. Se recuerda si estaba
+  abierta (`LUCQA_AGENT_LIST=1`).
+- **Paneles:** una pestaña puede tener varias terminales lado a lado o una encima de otra
+  (`Alt+Shift++`, `Alt+Shift+-`). Cada panel es su propia shell con su agente: el punto de
+  la pestaña muestra el más urgente de ellos, y la lista y `Ctrl+Shift+A` los ven uno a
+  uno. La sesión los guarda tal cual: al volver, la pestaña sale dividida igual, con cada
+  agente en su conversación.
 - **Aviso de Windows** cuando un agente de una pestaña que no estás mirando termina o te
   pide algo; al pulsarlo se va a esa pestaña. Se quita en Opciones → *Avisar cuando un
   agente termina*. Para que Claude Code avise también cuando pide permiso, elige
