@@ -15,7 +15,7 @@ pub struct COORD {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct RECT {
     pub left: i32,
     pub top: i32,
@@ -213,6 +213,7 @@ extern "system" {
     pub fn GetClientRect(h: HWND, r: *mut RECT) -> i32;
     pub fn FillRect(dc: isize, r: *const RECT, brush: isize) -> i32;
     pub fn FrameRect(dc: isize, r: *const RECT, brush: isize) -> i32;
+    pub fn MessageBeep(kind: u32) -> i32;
     pub fn LoadCursorW(inst: isize, name: usize) -> isize;
     pub fn LoadImageW(inst: isize, name: *const u16, kind: u32, w: i32, h: i32, flags: u32) -> isize;
     pub fn GetSystemMetrics(index: i32) -> i32;
@@ -305,7 +306,9 @@ pub const MF_SEPARATOR: u32 = 0x0800;
 pub const MF_GRAYED: u32 = 0x0001;
 pub const MF_POPUP: u32 = 0x0010;
 pub const DT_CENTER: u32 = 0x0001;
+pub const DT_RIGHT: u32 = 0x0002;
 pub const DT_VCENTER: u32 = 0x0004;
+pub const DT_WORDBREAK: u32 = 0x0010;
 pub const DT_SINGLELINE: u32 = 0x0020;
 pub const DT_NOPREFIX: u32 = 0x0800;
 pub const DT_END_ELLIPSIS: u32 = 0x8000;
@@ -363,6 +366,10 @@ pub const WS_EX_TOPMOST: u32 = 0x8;
 pub const SW_HIDE: i32 = 0;
 pub const IDC_ARROW: usize = 32512;
 pub const IDC_HAND: usize = 32649;
+pub const IDC_SIZEWE: usize = 32644;
+pub const IDC_SIZENS: usize = 32645;
+pub const VK_ADD: usize = 0x6B;
+pub const VK_SUBTRACT: usize = 0x6D;
 pub const HWND_TOPMOST: HWND = -1;
 pub const SWP_SHOWWINDOW: u32 = 0x40;
 pub const MK_CONTROL: usize = 0x8;
@@ -418,6 +425,10 @@ extern "system" {
     pub fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> isize;
     pub fn FillRgn(dc: isize, rgn: isize, brush: isize) -> i32;
     pub fn Ellipse(dc: isize, l: i32, t: i32, r: i32, b: i32) -> i32;
+    pub fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+    pub fn Polygon(dc: isize, pts: *const POINT, n: i32) -> i32;
+    pub fn Polyline(dc: isize, pts: *const POINT, n: i32) -> i32;
+    pub fn Pie(dc: isize, l: i32, t: i32, r: i32, b: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> i32;
     pub fn GetStockObject(i: i32) -> isize;
     pub fn GetGlyphIndicesW(dc: isize, s: *const u16, n: i32, out: *mut u16, flags: u32) -> u32;
     pub fn CreateFontW(

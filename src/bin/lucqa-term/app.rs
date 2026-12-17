@@ -1,5 +1,6 @@
 //! La app de Windows: ventana Win32 + GDI + ConPTY.
 
+use crate::layout::{Node, Seen};
 use crate::status::{status_of, strip_status, tab_label};
 use crate::{agents, gdip, links, menu, opts, ssh, taskbar, vt};
 use crate::pty::Pty;
@@ -7,7 +8,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
@@ -39,6 +40,8 @@ fn font_pt() -> i32 {
     env::var("LUCQA_FONT_SIZE").ok().and_then(|s| s.trim().parse().ok()).map_or(FONT_PT, |p: i32| p.clamp(6, 40))
 }
 const PAD: i32 = 8; // a 96 ppp
+/// Margen derecho de más, para la barra de desplazamiento (a 96 ppp).
+const SB_EXTRA: i32 = 6;
 
 fn palette(i: u8) -> u32 {
     match i {
@@ -72,7 +75,12 @@ const TIMER_AGENT: usize = 4; // mira si los agentes que trabajaban han parado
 const TIMER_TIP: usize = 5; // el ratón lleva un rato sobre una pestaña: su ficha
 const TIMER_STATS: usize = 6; // ficha abierta: memoria y CPU al día
 const TIMER_SESSION: usize = 7; // guarda la sesión si cambió (por si se va la luz)
+const TIMER_SCROLLBAR: usize = 8; // esconde la barra de desplazamiento tras un rato quieta
+const TIMER_AUTOSCROLL: usize = 9; // seleccionando con el ratón fuera del texto: desplaza
+/// La barra de desplazamiento se queda a la vista este rato tras moverse la vista.
+const SCROLLBAR_SHOW: Duration = Duration::from_millis(1200);
 const WM_APP_TRAY: u32 = WM_APP + 4; // el aviso de Windows (o su ícono) se pulsó o se fue
+const WM_APP_SIZE: u32 = WM_APP + 5; // un WM_SIZE que llegó mientras se atendía otro mensaje
 const BUSY_DELAY: Duration = Duration::from_millis(1500);
 
 struct Shared {
@@ -80,6 +88,9 @@ struct Shared {
     term: Mutex<Term>,
     pty: Pty,
     dirty: AtomicBool,
+    /// Primera tecla enviada a la que el programa aún no ha reaccionado (ms de
+    /// trace::ms; 0: ninguna). Para anotar cuándo un programa deja de leer el teclado.
+    key_at: AtomicU64,
 }
 
 impl Shared {
@@ -97,13 +108,26 @@ fn spawn_reader(sh: Arc<Shared>, hwnd: HWND) {
             if n == 0 {
                 break;
             }
-            let replies = {
+            let t0 = crate::trace::now();
+            let (replies, sync) = {
                 let mut t = sh.term();
+                let t1 = crate::trace::now();
                 t.feed(&buf[..n]);
-                std::mem::take(&mut t.replies)
+                crate::trace::trace!("read\ttab={}\tn={n}\tlock_ms={:.2}\tfeed_ms={:.2}\tsync={}", sh.id, (t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3, t.sync);
+                // El programa reaccionó: si hubo una tecla esperando mucho, se anota.
+                let k = sh.key_at.swap(0, Ordering::AcqRel);
+                let wait = crate::trace::ms().saturating_sub(k);
+                if k != 0 && wait >= 3000 {
+                    let who = t.title.clone().filter(|x| !x.is_empty()).or_else(|| t.cwd.clone()).map(|w| format!(" · {w}")).unwrap_or_default();
+                    crate::trace::slow!("pestaña {}: el programa tardó {:.1} s en reaccionar a una tecla (no leía el teclado){who}", sh.id, wait as f64 / 1000.0);
+                }
+                (std::mem::take(&mut t.replies), t.sync)
             };
+            let _ = sync;
             if !replies.is_empty() {
+                let t0 = crate::trace::now();
                 sh.pty.write(&replies);
+                crate::trace::trace!("reply\ttab={}\tn={}\twrite_ms={:.2}", sh.id, replies.len(), t0.elapsed().as_secs_f64() * 1e3);
             }
             if hwnd != 0 && !sh.dirty.swap(true, Ordering::AcqRel) {
                 unsafe { PostMessageW(hwnd, WM_APP_DIRTY, sh.id, 0) };
@@ -135,6 +159,9 @@ struct Fonts {
     bold: isize,
     sym: [isize; 2], // Segoe UI Symbol (normal y reducida) para lo que la fuente no tiene
     ui: isize,       // Segoe UI: títulos de las pestañas
+    ui_b: isize,     // en negrita (nombres en la lista de agentes)
+    ui_s: isize,     // pequeña (títulos de grupo, atajos)
+    ui_l: isize,     // grande (lo que se escribe en la paleta)
     glyphs: isize,   // Segoe Fluent Icons (o MDL2): botones de la barra; 0 si no hay
     icon: isize,     // el gatito a 16 px (escalado), para las pestañas
     cw: i32,
@@ -179,7 +206,8 @@ impl Fonts {
                 }
                 DeleteObject(font);
             }
-            let ui = CreateFontW(px(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let segoe = |size: i32, weight: i32| CreateFontW(px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let (ui, ui_b, ui_s, ui_l) = (segoe(12, 400), segoe(12, 600), segoe(11, 400), segoe(15, 400));
             let s16 = 16 * dpi as i32 / 96;
             let icon = LoadImageW(GetModuleHandleW(null()), std::ptr::without_provenance(1), IMAGE_ICON, s16, s16, 0);
             let normal = create(&face, 400);
@@ -191,7 +219,7 @@ impl Fonts {
             ReleaseDC(0, dc);
             let symbol = |h: i32| CreateFontW(h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI Symbol").as_ptr());
             let sym = [symbol(h * 9 / 10), symbol(h * 7 / 10)];
-            Fonts { normal, bold, sym, ui, glyphs, icon, cw: tm.tmAveCharWidth.max(1), ch: tm.tmHeight.max(1) }
+            Fonts { normal, bold, sym, ui, ui_b, ui_s, ui_l, glyphs, icon, cw: tm.tmAveCharWidth.max(1), ch: tm.tmHeight.max(1) }
         }
     }
 }
@@ -204,6 +232,9 @@ impl Drop for Fonts {
             DeleteObject(self.sym[0]);
             DeleteObject(self.sym[1]);
             DeleteObject(self.ui);
+            DeleteObject(self.ui_b);
+            DeleteObject(self.ui_s);
+            DeleteObject(self.ui_l);
             if self.glyphs != 0 {
                 DeleteObject(self.glyphs);
             }
@@ -231,15 +262,18 @@ const MARK_HIT: u8 = 1;
 const MARK_CUR: u8 = 2;
 const MARK_LINK: u8 = 3;
 
-struct Tab {
+/// Una terminal: su shell, lo que se ve de ella y lo que se sabe de su agente. Una pestaña
+/// tiene una o varias (paneles).
+struct Pane {
     sh: Arc<Shared>,
+    rect: RECT,    // dónde va en la ventana (lo pone on_size)
+    row_cache: Vec<u64>, // huella de cada fila ya dibujada en el búfer
     scroll: usize, // líneas que el usuario ha subido en el historial
     sel: Option<(Pos, Pos)>,
     title: String,
     cwd: Option<String>,
     progress: (u8, u8), // OSC 9;4: 0 nada, 1 valor, 2 error, 3 ocupado, 4 pausa
     busy_since: Instant,
-    name: Option<String>, // nombre puesto a mano (manda sobre el título del programa)
     agent: agents::Agent, // en qué está el agente que corre en ella
     glyph: String,        // símbolo de estado con el que empieza su título
     anim_at: Instant,     // la última vez que ese símbolo cambió
@@ -248,6 +282,101 @@ struct Tab {
     unseen: bool,         // terminó o pidió algo sin que se estuviera mirando
     left_check: Option<Instant>, // el agente salió: mirar luego si quedaron procesos vivos
     stats: Option<agents::Stats>,
+    said: crate::status::Said, // lo que el programa dice de su estado (OSC 7501)
+}
+
+impl Pane {
+    fn new(sh: Arc<Shared>, cwd: Option<String>) -> Pane {
+        let now = Instant::now();
+        Pane { sh, rect: RECT::default(), row_cache: Vec::new(), scroll: 0, sel: None, title: "lucqa".into(), cwd, progress: (0, 0),
+            busy_since: now, agent: agents::Agent::No, glyph: String::new(), anim_at: now, flips: 0, since: now,
+            unseen: false, left_check: None, stats: None, said: Default::default() }
+    }
+
+    fn busy_shown(&self) -> bool {
+        self.progress.0 == 3 && self.busy_since.elapsed() >= BUSY_DELAY
+    }
+
+    /// En qué está su agente, como lo cuenta la lista de agentes (None: no hay agente).
+    fn state(&self) -> Option<Seen> {
+        Seen::of(self.agent, self.unseen)
+    }
+
+    /// Cómo se llama su agente: lo que dijo él mismo (OSC 7501) o lo que se ve en el título.
+    fn app(&self) -> String {
+        crate::layout::agent_app(self.said.app.as_deref(), &self.title)
+    }
+}
+
+/// Un separador entre paneles: su raya, si es horizontal, el trozo que reparte y el
+/// camino hasta su nodo (false: parte a, true: parte b).
+struct Sep {
+    line: RECT,
+    down: bool,
+    area: RECT,
+    path: Vec<bool>,
+}
+
+impl Node {
+    /// Divide `r` entre los paneles, dejando `gap` píxeles entre ellos.
+    fn rects(&self, r: RECT, gap: i32, out: &mut Vec<(usize, RECT)>) {
+        match self {
+            Node::Leaf(id) => out.push((*id, r)),
+            Node::Split { down, at, a, b } => {
+                let (ra, rb, _) = Self::cut(r, *down, *at, gap);
+                a.rects(ra, gap, out);
+                b.rects(rb, gap, out);
+            }
+        }
+    }
+
+    /// Las dos partes de `r` y la raya que las separa.
+    fn cut(r: RECT, down: bool, at: f32, gap: i32) -> (RECT, RECT, RECT) {
+        if down {
+            let y = r.top + ((r.bottom - r.top) as f32 * at) as i32;
+            (RECT { bottom: y, ..r }, RECT { top: y + gap, ..r }, RECT { top: y, bottom: y + gap, ..r })
+        } else {
+            let x = r.left + ((r.right - r.left) as f32 * at) as i32;
+            (RECT { right: x, ..r }, RECT { left: x + gap, ..r }, RECT { left: x, right: x + gap, ..r })
+        }
+    }
+
+    fn seps(&self, r: RECT, gap: i32, path: &mut Vec<bool>, out: &mut Vec<Sep>) {
+        if let Node::Split { down, at, a, b } = self {
+            let (ra, rb, line) = Self::cut(r, *down, *at, gap);
+            out.push(Sep { line, down: *down, area: r, path: path.clone() });
+            path.push(false);
+            a.seps(ra, gap, path, out);
+            path.pop();
+            path.push(true);
+            b.seps(rb, gap, path, out);
+            path.pop();
+        }
+    }
+}
+
+/// Una pestaña: uno o varios paneles repartidos según `layout`. Lo que se le pregunta a
+/// la pestaña (su shell, su título, su agente…) es lo de su panel activo, por `Deref`; lo
+/// que vale para todos sus paneles se recorre en `panes`.
+struct Tab {
+    id: usize, // no cambia al moverla (los índices sí)
+    panes: Vec<Pane>,
+    focus: usize, // panel activo
+    layout: Node,
+    name: Option<String>, // nombre puesto a mano (manda sobre el título del programa)
+}
+
+impl std::ops::Deref for Tab {
+    type Target = Pane;
+    fn deref(&self) -> &Pane {
+        &self.panes[self.focus]
+    }
+}
+
+impl std::ops::DerefMut for Tab {
+    fn deref_mut(&mut self) -> &mut Pane {
+        &mut self.panes[self.focus]
+    }
 }
 
 impl Tab {
@@ -263,8 +392,8 @@ impl Tab {
         }
     }
 
-    fn busy_shown(&self) -> bool {
-        self.progress.0 == 3 && self.busy_since.elapsed() >= BUSY_DELAY
+    fn pane_index(&self, id: usize) -> Option<usize> {
+        self.panes.iter().position(|p| p.sh.id == id)
     }
 }
 
@@ -280,6 +409,51 @@ struct Find {
     query: String,
     hits: Vec<(u64, usize, usize)>, // (línea absoluta, columna inicial, final)
     cur: usize,
+}
+
+/// Paleta de órdenes (Ctrl+Mayús+P): todo lo que hace la terminal, para buscarlo escribiendo.
+struct Palette {
+    query: String,
+    items: Vec<PItem>,
+    shown: Vec<usize>, // las de `items` que encajan con lo escrito, en orden
+    at: usize,         // la elegida (en `shown`)
+    top: usize,        // primera fila de la lista que se ve (al bajar con las flechas)
+    high: u16,         // mitad alta de un carácter UTF-16 doble
+}
+
+struct PItem {
+    group: &'static str,
+    icon: char,
+    color: u32,
+    text: String,
+    keys: &'static str,
+    act: PAct,
+}
+
+#[derive(Clone, Copy)]
+enum PAct {
+    Cmd(usize),             // lo mismo que esa entrada del menú ▾
+    Pane(usize, usize),     // ir a esa pestaña (id) y a ese panel (id de su shell)
+}
+
+/// Dónde va cada cosa de la paleta (en píxeles de la ventana).
+struct PalGeo {
+    frame: RECT,
+    input: RECT,
+    list: RECT,
+    row_h: i32,
+    head_h: i32,
+    rows: Vec<(RECT, Option<usize>)>, // filas visibles: (sitio, índice en `shown`; None = título de grupo)
+}
+
+/// Fila de la lista de agentes: un panel con agente, o el título de un grupo.
+struct SideRow {
+    rect: RECT,
+    pane: Option<(usize, usize)>, // (id de la pestaña, id de la shell)
+    state: Seen,
+    title: String,
+    sub: String,
+    num: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -343,8 +517,7 @@ struct App {
     quake: bool,
     slide: Option<(bool, u8)>, // animación del modo Quake: (mostrando, fotograma)
     mouse_btn: Option<u8>,     // botón pulsado que se está informando al programa
-    row_cache: Vec<u64>,       // huella de cada fila ya dibujada en el búfer
-    frame_key: (i32, i32, i32, i32, i32, usize),
+    frame_key: u64,            // huella de la disposición del último repintado completo
     eco: bool,                 // modo eficiencia (minimizada u oculta)
     bar_hover: Option<BarHit>, // lo que hay bajo el ratón en la barra
     bar_press: Option<BarHit>, // botón de la ventana pulsado (actúa al soltar)
@@ -356,6 +529,17 @@ struct App {
     tip: Option<usize>,       // ficha de la pestaña (id) bajo el ratón
     session_sig: String,      // huella de la última sesión guardada
     ssh_hosts: Vec<String>,   // los del último menú SSH abierto
+    sync_wait: bool,          // TIMER_SYNC en marcha (no se reinicia con cada lectura)
+    wheel: i32,               // rueda acumulada (los touchpads mandan pasos pequeños)
+    sb_until: Option<Instant>, // la barra de desplazamiento se ve hasta entonces
+    sb_drag: Option<i32>,      // arrastrando el pulgar: dónde se agarró (px desde su borde)
+    sb_hover: bool,            // ratón sobre la barra de desplazamiento
+    sel_at: isize,             // última posición del ratón seleccionando (para desplazar)
+    autoscroll: bool,          // TIMER_AUTOSCROLL en marcha
+    side: bool,                // lista de agentes a la izquierda (Ctrl+Mayús+B)
+    side_hover: Option<(usize, usize)>, // fila de la lista bajo el ratón (pestaña, shell)
+    palette: Option<Palette>,  // paleta de órdenes abierta (Ctrl+Mayús+P)
+    sep_drag: Option<(Vec<bool>, bool, RECT)>, // arrastrando un separador: (camino, horizontal, trozo)
 }
 
 thread_local! {
@@ -385,9 +569,16 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: usize, l: isize) -> isize 
         return 0;
     }
     // try_borrow: si Windows nos reentra (p. ej. SetWindowPos -> WM_SIZE), cae al manejo por defecto.
+    // Un WM_SIZE así (p. ej. al maximizar con nuestro botón, que llama a ShowWindow) se
+    // atiende en cuanto termine el mensaje en curso: si no, la rejilla no cambiaría.
     let r = APP.with(|a| match a.try_borrow_mut() {
         Ok(mut g) => g.as_mut().and_then(|app| app.handle(m, w, l)),
-        Err(_) => None,
+        Err(_) => {
+            if m == WM_SIZE {
+                PostMessageW(h, WM_APP_SIZE, w, 0);
+            }
+            None
+        }
     });
     r.unwrap_or_else(|| DefWindowProcW(h, m, w, l))
 }
@@ -477,9 +668,58 @@ impl App {
         }
     }
 
-    /// Coordenada y de la primera fila de texto.
+    /// Coordenada y de la primera fila de texto del panel activo.
     fn top(&self) -> i32 {
-        self.pad() + self.bar_h()
+        self.org().1
+    }
+
+    /// Esquina de la primera celda del panel activo.
+    fn org(&self) -> (i32, i32) {
+        let r = self.tab().rect;
+        (r.left + self.pad(), r.top + self.pad())
+    }
+
+    /// Ancho de la lista de agentes (0 si no se ve).
+    /// Ancho de la lista de agentes (nunca más de media ventana: en una estrecha, la
+    /// terminal sigue cabiendo).
+    fn side_w(&self) -> i32 {
+        if !self.side {
+            return 0;
+        }
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        self.s(264).min(rc.right / 2)
+    }
+
+    /// Lo que separa dos paneles.
+    fn gap(&self) -> i32 {
+        self.s(1).max(1)
+    }
+
+    /// El sitio de las terminales con `tabs` pestañas: bajo la barra y a la derecha de la
+    /// lista de agentes.
+    fn area_for(&self, tabs: usize) -> RECT {
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let bar = if !self.quake || tabs > 1 { self.s(36) } else { 0 };
+        RECT { left: self.side_w(), top: bar, right: rc.right, bottom: rc.bottom }
+    }
+
+    fn area(&self) -> RECT {
+        self.area_for(self.tabs.len())
+    }
+
+    /// Columnas y filas que caben en un panel de ese tamaño.
+    fn grid_of(&self, r: &RECT) -> (usize, usize) {
+        let p = self.pad();
+        let cols = ((r.right - r.left - 2 * p - self.s(SB_EXTRA)) / self.fonts.cw).max(2) as usize;
+        let rows = ((r.bottom - r.top - 2 * p) / self.fonts.ch).max(1) as usize;
+        (cols, rows)
+    }
+
+    /// (pestaña, panel) de la shell `id`.
+    fn find_pane(&self, id: usize) -> Option<(usize, usize)> {
+        self.tabs.iter().enumerate().find_map(|(i, t)| t.pane_index(id).map(|p| (i, p)))
     }
 
     fn tab(&self) -> &Tab {
@@ -492,16 +732,6 @@ impl App {
 
     fn invalidate(&self) {
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
-    }
-
-    fn grid_size_for(&self, tabs: usize) -> (usize, usize) {
-        let mut rc = RECT::default();
-        unsafe { GetClientRect(self.hwnd, &mut rc) };
-        let p = self.pad();
-        let bar = if !self.quake || tabs > 1 { self.s(36) } else { 0 };
-        let cols = ((rc.right - 2 * p) / self.fonts.cw).max(2) as usize;
-        let rows = ((rc.bottom - 2 * p - bar) / self.fonts.ch).max(1) as usize;
-        (cols, rows)
     }
 
     fn handle(&mut self, m: u32, w: usize, l: isize) -> Option<isize> {
@@ -532,6 +762,51 @@ impl App {
                 return r;
             }
         }
+        if self.palette.is_some() {
+            if let Some(r) = self.palette_mouse(m, w, l) {
+                return Some(r);
+            }
+        }
+        // La lista de agentes y los separadores de los paneles.
+        if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && self.mouse_btn.is_none() && !self.selecting {
+            let (x, y) = xy(l);
+            if self.side && x < self.side_w() && y >= self.bar_h() {
+                if m != WM_RBUTTONDOWN && m != WM_MBUTTONDOWN {
+                    self.side_click(x, y);
+                }
+                return Some(0);
+            }
+            if m != WM_RBUTTONDOWN && m != WM_MBUTTONDOWN && y >= self.bar_h() {
+                if let Some(sep) = self.sep_at(x, y) {
+                    self.sep_drag = Some((sep.path, sep.down, sep.area));
+                    unsafe { SetCapture(self.hwnd) };
+                    return Some(0);
+                }
+            }
+            // Un clic en otro panel lo hace el activo (y el clic sigue contando allí).
+            if y >= self.bar_h() {
+                if let Some(pi) = self.pane_at(x, y) {
+                    if pi != self.tabs[self.active].focus {
+                        self.focus_pane(pi);
+                    }
+                }
+            }
+        }
+        if self.sep_drag.is_some() {
+            match m {
+                WM_MOUSEMOVE => {
+                    let (x, y) = xy(l);
+                    self.sep_drag_to(x, y);
+                    return Some(0);
+                }
+                WM_LBUTTONUP => {
+                    self.sep_drag = None;
+                    unsafe { ReleaseCapture() };
+                    return Some(0);
+                }
+                _ => {}
+            }
+        }
         // Doble clic: con un programa que usa el ratón (vim, htop…) es una pulsación más.
         let m = if m == WM_LBUTTONDBLCLK && self.tab().sh.term().mouse != 0 { WM_LBUTTONDOWN } else { m };
         match m {
@@ -540,13 +815,52 @@ impl App {
                 self.drag_to(xy(l).0);
                 return Some(0);
             }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if self.on_scrollbar(xy(l)) => {
+                self.scrollbar_press(xy(l).1);
+                return Some(0);
+            }
+            WM_MOUSEMOVE if self.sb_drag.is_some() => {
+                self.scrollbar_drag(xy(l).1);
+                return Some(0);
+            }
+            WM_LBUTTONUP if self.sb_drag.is_some() => {
+                self.sb_drag = None;
+                unsafe { ReleaseCapture() };
+                self.show_scrollbar();
+                return Some(0);
+            }
             WM_MOUSEMOVE => {
-                let hit = if xy(l).1 < self.bar_h() { self.bar_hit(l) } else { None };
+                let hit = if xy(l).1 < self.bar_h() && !self.selecting { self.bar_hit(l) } else { None };
                 self.set_bar_hover(hit);
+                let side = if self.selecting { None } else { self.side_hit(xy(l).0, xy(l).1) };
+                if side != self.side_hover {
+                    self.side_hover = side;
+                    if side.is_some() {
+                        self.track_leave();
+                    }
+                    self.invalidate();
+                }
+                let over = !self.selecting && self.on_scrollbar(xy(l));
+                if over != self.sb_hover {
+                    self.sb_hover = over;
+                    if over {
+                        self.track_leave();
+                    } else {
+                        self.show_scrollbar(); // se va apagando al salir
+                    }
+                    self.invalidate();
+                }
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 self.set_bar_hover(None);
+                if self.side_hover.take().is_some() {
+                    self.invalidate();
+                }
+                if self.sb_hover {
+                    self.sb_hover = false;
+                    self.show_scrollbar();
+                }
                 return Some(0);
             }
             WM_LBUTTONUP if self.drag_tab.is_some() => {
@@ -585,19 +899,26 @@ impl App {
             }
             WM_TIMER if w == TIMER_SLIDE => self.slide_step(),
             WM_TIMER if w == TIMER_AGENT => self.agent_tick(),
-            WM_TIMER if w == TIMER_SESSION => self.autosave(),
+            WM_TIMER if w == TIMER_SESSION => {
+                if self.side {
+                    self.invalidate(); // «hace 2 min» de la lista de agentes, al día
+                }
+                let t0 = crate::trace::now();
+                self.autosave();
+                crate::trace::trace!("autosave\tms={:.2}", t0.elapsed().as_secs_f64() * 1e3);
+            }
             WM_TIMER if w == TIMER_TIP => {
                 unsafe { KillTimer(self.hwnd, TIMER_TIP) };
                 if let Some(BarHit::Tab(i) | BarHit::Close(i)) = self.bar_hover {
-                    if self.menu.is_none() && self.drag_tab.is_none() {
+                    if let (true, Some(id)) = (self.menu.is_none() && self.drag_tab.is_none(), self.tabs.get(i).map(|t| t.id)) {
                         self.refresh_stats(i);
-                        self.tip = Some(self.tabs[i].sh.id);
+                        self.tip = Some(id);
                         unsafe { SetTimer(self.hwnd, TIMER_STATS, 1000, null()) };
                         self.invalidate();
                     }
                 }
             }
-            WM_TIMER if w == TIMER_STATS => match self.tip.and_then(|id| self.tabs.iter().position(|t| t.sh.id == id)) {
+            WM_TIMER if w == TIMER_STATS => match self.tip.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
                 Some(i) => {
                     self.refresh_stats(i);
                     self.invalidate();
@@ -620,14 +941,28 @@ impl App {
                 return None; // y Windows la cierra
             }
             WM_ENDSESSION if w != 0 => self.save_session(),
-            WM_TIMER if w == TIMER_SYNC => {
-                unsafe { KillTimer(self.hwnd, TIMER_SYNC) };
+            WM_TIMER if w == TIMER_SCROLLBAR => {
+                unsafe { KillTimer(self.hwnd, TIMER_SCROLLBAR) };
                 self.invalidate();
             }
-            WM_SIZE => {
+            WM_TIMER if w == TIMER_AUTOSCROLL => self.autoscroll_step(),
+            WM_TIMER if w == TIMER_SYNC => {
+                crate::trace::trace!("sync-timer");
+                unsafe { KillTimer(self.hwnd, TIMER_SYNC) };
+                self.sync_wait = false;
+                self.invalidate();
+            }
+            WM_SIZE | WM_APP_SIZE => {
                 self.menu = None; // su sitio ya no vale
-                self.set_eco(w == SIZE_MINIMIZED);
-                self.on_size();
+                let min = w == SIZE_MINIMIZED;
+                if !self.quake {
+                    self.set_eco(min); // en el modo Quake lo lleva la animación
+                }
+                // Minimizada, el área mide 0: la rejilla se queda como estaba (si no, la
+                // pantalla y los programas abiertos se redibujarían a 2 columnas).
+                if !min {
+                    self.on_size();
+                }
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 self.focused = m == WM_SETFOCUS;
@@ -650,6 +985,8 @@ impl App {
                 self.invalidate();
             }
             WM_CHAR | WM_SYSCHAR if self.menu.is_some() => {}
+            WM_CHAR if self.palette.is_some() => self.palette_char(w as u16),
+            WM_SYSCHAR if self.palette.is_some() => {}
             WM_CHAR if self.rename.is_some() => self.rename_char(w as u16),
             WM_SYSCHAR if self.rename.is_some() => {}
             WM_CHAR => self.on_char(w as u16),
@@ -666,9 +1003,21 @@ impl App {
                 self.invalidate();
             }
             WM_SETCURSOR if (l & 0xFFFF) == 1 => {
-                let cursor = if self.hover.is_some() {
+                let mut pt = POINT::default();
+                unsafe {
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(self.hwnd, &mut pt);
+                }
+                let sep = self.sep_drag.as_ref().map(|s| s.1).or_else(|| (pt.y >= self.bar_h()).then(|| self.sep_at(pt.x, pt.y).map(|s| s.down)).flatten());
+                let cursor = if let Some(down) = sep.filter(|_| self.menu.is_none() && self.palette.is_none()) {
+                    if down {
+                        IDC_SIZENS
+                    } else {
+                        IDC_SIZEWE
+                    }
+                } else if self.hover.is_some() {
                     IDC_HAND
-                } else if self.mouse_over_bar() || self.menu.is_some() {
+                } else if self.mouse_over_bar() || self.menu.is_some() || self.palette.is_some() || self.sb_hover || self.sb_drag.is_some() || (self.side && pt.x < self.side_w()) {
                     IDC_ARROW
                 } else {
                     return None;
@@ -679,9 +1028,15 @@ impl App {
             WM_MOUSEWHEEL => {
                 let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
                 if key(VK_CONTROL) {
-                    self.zoom(if delta > 0 { 1 } else { -1 });
+                    let n = self.wheel_steps(delta, 120);
+                    if n != 0 {
+                        self.zoom(n.signum());
+                    }
                 } else {
-                    self.scroll_by(delta / 40); // 3 líneas por paso
+                    let n = self.wheel_steps(delta, 40); // 3 líneas por paso de la rueda
+                    if n != 0 {
+                        self.scroll_by(n);
+                    }
                 }
             }
             WM_LBUTTONDBLCLK => {
@@ -724,6 +1079,13 @@ impl App {
                 if let Some((a, _)) = self.tab().sel {
                     self.tab_mut().sel = Some((a, p));
                 }
+                // Fuera del texto (arriba, sobre las pestañas, o abajo): la vista se
+                // desplaza sola mientras el ratón siga ahí, como en la consola de Windows.
+                self.sel_at = l;
+                if self.autoscroll_lines().is_some() && !self.autoscroll {
+                    self.autoscroll = true;
+                    unsafe { SetTimer(self.hwnd, TIMER_AUTOSCROLL, 50, null()) };
+                }
                 self.invalidate();
             }
             WM_MOUSEMOVE => {
@@ -735,6 +1097,7 @@ impl App {
             }
             WM_LBUTTONUP if self.selecting => {
                 self.selecting = false;
+                self.stop_autoscroll();
                 unsafe { ReleaseCapture() };
                 self.sel_to_editor();
                 if matches!(self.tab().sel, Some((a, b)) if a == b) {
@@ -765,20 +1128,210 @@ impl App {
         Some(0)
     }
 
+    /// Pasos enteros de la rueda (de `unit` en `unit`); el resto se guarda para la próxima:
+    /// los touchpads mandan muchos movimientos pequeños que, sueltos, no llegan a uno.
+    fn wheel_steps(&mut self, delta: i32, unit: i32) -> i32 {
+        if delta.signum() != self.wheel.signum() {
+            self.wheel = 0; // cambió de sentido
+        }
+        self.wheel += delta;
+        let n = self.wheel / unit;
+        self.wheel -= n * unit;
+        n
+    }
+
     fn on_size(&mut self) {
-        let (cols, rows) = self.grid_size_for(self.tabs.len());
-        for tab in &self.tabs {
-            let changed = {
-                let mut t = tab.sh.term();
-                let c = t.cols != cols || t.rows != rows;
-                t.resize(cols, rows);
-                c
-            };
-            if changed {
-                tab.sh.pty.resize(cols as i16, rows as i16);
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        if rc.right <= 0 || rc.bottom <= 0 {
+            return; // minimizada u oculta: nada que medir
+        }
+        let (area, gap) = (self.area(), self.gap());
+        for ti in 0..self.tabs.len() {
+            let mut rects = Vec::new();
+            self.tabs[ti].layout.rects(area, gap, &mut rects);
+            for (id, r) in rects {
+                let (cols, rows) = self.grid_of(&r);
+                let Some(pi) = self.tabs[ti].pane_index(id) else { continue };
+                let pane = &mut self.tabs[ti].panes[pi];
+                pane.rect = r;
+                let changed = {
+                    let mut t = pane.sh.term();
+                    let c = t.cols != cols || t.rows != rows;
+                    t.resize(cols, rows);
+                    c
+                };
+                if changed {
+                    pane.sh.pty.resize(cols as i16, rows as i16);
+                }
             }
         }
         self.invalidate();
+    }
+
+    /// Una terminal nueva de `cols` x `rows` en `cwd` (con `run` como primera orden de la
+    /// shell). Su shell lleva el id `self.next_id`.
+    fn spawn_pane(&mut self, cwd: Option<String>, run: Option<&str>, cols: usize, rows: usize) -> Option<Pane> {
+        let lucqa = self.cmd.to_lowercase().contains("lucqa");
+        if let (Some(r), true) = (run, lucqa) {
+            env::set_var("LUCQA_RUN", r);
+        }
+        let spawned = Pty::spawn(&self.cmd, cols as i16, rows as i16, cwd.as_deref());
+        env::remove_var("LUCQA_RUN");
+        let pty = match spawned {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { MessageBoxW(self.hwnd, wide(&e.to_string()).as_ptr(), wide("lucqa-term").as_ptr(), 0x10) };
+                return None;
+            }
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let sh = Arc::new(Shared { id, term: Mutex::new(Term::new(cols, rows)), pty, dirty: AtomicBool::new(false), key_at: AtomicU64::new(0) });
+        spawn_reader(sh.clone(), self.hwnd);
+        let (waiter, hwnd) = (sh.clone(), self.hwnd);
+        thread::spawn(move || {
+            waiter.pty.wait_exit();
+            unsafe { PostMessageW(hwnd, WM_APP_EXIT, waiter.id, 0) }; // la shell terminó
+        });
+        // Sin carpeta pedida, la de la terminal (hasta que la shell diga la suya).
+        let cwd = cwd.or_else(|| env::current_dir().ok().map(|d| d.display().to_string()));
+        Some(Pane::new(sh, cwd))
+    }
+
+    /// Parte el panel activo en dos (`down`: uno encima de otro) con una terminal nueva en
+    /// su misma carpeta, que pasa a ser la activa.
+    fn split(&mut self, down: bool) {
+        let (old, cwd) = (self.tab().sh.id, self.tab().cwd.clone());
+        let new = self.next_id;
+        let mut layout = self.tabs[self.active].layout.clone();
+        if !layout.split(old, new, down) {
+            return;
+        }
+        let mut rects = Vec::new();
+        layout.rects(self.area(), self.gap(), &mut rects);
+        let Some(r) = rects.iter().find(|x| x.0 == new).map(|x| x.1) else { return };
+        let (cols, rows) = self.grid_of(&r);
+        // Demasiado pequeño para trabajar en él: no se parte.
+        if cols < 20 || rows < 4 {
+            unsafe { MessageBeep(0xFFFFFFFF) };
+            return;
+        }
+        let Some(pane) = self.spawn_pane(cwd, None, cols, rows) else { return };
+        let tab = &mut self.tabs[self.active];
+        tab.layout = layout;
+        tab.panes.push(pane);
+        let last = tab.panes.len() - 1;
+        self.focus_pane(last);
+        self.on_size();
+    }
+
+    /// Pasa al panel `pi` de la pestaña activa.
+    fn focus_pane(&mut self, pi: usize) {
+        let tab = &mut self.tabs[self.active];
+        if pi >= tab.panes.len() {
+            return;
+        }
+        if tab.focus != pi && (self.selecting || self.mouse_btn.is_some()) {
+            self.selecting = false;
+            self.mouse_btn = None;
+            self.stop_autoscroll();
+            unsafe { ReleaseCapture() };
+        }
+        let tab = &mut self.tabs[self.active];
+        if tab.focus != pi {
+            // 1004: el programa de cada panel quiere saber si tiene el foco.
+            let (from, to) = (&tab.panes[tab.focus], &tab.panes[pi]);
+            if self.focused {
+                if from.sh.term().focus_events {
+                    from.sh.pty.write(b"\x1b[O");
+                }
+                if to.sh.term().focus_events {
+                    to.sh.pty.write(b"\x1b[I");
+                }
+            }
+            tab.focus = pi;
+            self.find = None;
+            self.hover = None;
+        }
+        if self.focused {
+            self.tabs[self.active].unseen = false;
+        }
+        self.sync_title();
+        self.update_taskbar();
+        self.invalidate();
+    }
+
+    /// Alt+flechas: al panel que hay en esa dirección (el más cercano que lo toque).
+    fn focus_dir(&mut self, vk: usize) {
+        let tab = &self.tabs[self.active];
+        let me = tab.rect;
+        let (cx, cy) = ((me.left + me.right) / 2, (me.top + me.bottom) / 2);
+        let best = tab
+            .panes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != tab.focus)
+            .filter_map(|(i, p)| {
+                let r = p.rect;
+                let (over_x, over_y) = (r.left < me.right && r.right > me.left, r.top < me.bottom && r.bottom > me.top);
+                let d = match vk {
+                    VK_LEFT if over_y && r.right <= me.left + 1 => me.left - r.right,
+                    VK_RIGHT if over_y && r.left >= me.right - 1 => r.left - me.right,
+                    VK_UP if over_x && r.bottom <= me.top + 1 => me.top - r.bottom,
+                    VK_DOWN if over_x && r.top >= me.bottom - 1 => r.top - me.bottom,
+                    _ => return None,
+                };
+                // a igual distancia, el que más se alinea con el centro del activo
+                let off = if matches!(vk, VK_LEFT | VK_RIGHT) { (cy - (r.top + r.bottom) / 2).abs() } else { (cx - (r.left + r.right) / 2).abs() };
+                Some(((d, off), i))
+            })
+            .min()
+            .map(|x| x.1);
+        if let Some(i) = best {
+            self.focus_pane(i);
+        }
+    }
+
+    /// Cierra el panel activo (o la pestaña, si es el único).
+    fn close_pane(&mut self) {
+        self.tab().sh.pty.kill(); // su hilo de espera avisará con WM_APP_EXIT
+    }
+
+    /// El panel de la pestaña activa bajo un punto de la ventana.
+    fn pane_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.tabs[self.active].panes.iter().position(|p| x >= p.rect.left && x < p.rect.right && y >= p.rect.top && y < p.rect.bottom)
+    }
+
+    /// Separador de paneles bajo un punto (con unos píxeles de margen para atinar).
+    fn sep_at(&self, x: i32, y: i32) -> Option<Sep> {
+        let mut seps = Vec::new();
+        self.tabs[self.active].layout.seps(self.area(), self.gap(), &mut Vec::new(), &mut seps);
+        let m = self.s(4);
+        seps.into_iter().find(|s| {
+            let l = &s.line;
+            if s.down {
+                x >= l.left && x < l.right && y >= l.top - m && y < l.bottom + m
+            } else {
+                y >= l.top && y < l.bottom && x >= l.left - m && x < l.right + m
+            }
+        })
+    }
+
+    /// Arrastrando un separador: reparte de nuevo su trozo.
+    fn sep_drag_to(&mut self, x: i32, y: i32) {
+        let Some((path, down, area)) = self.sep_drag.clone() else { return };
+        let (pos, a, b) = if down { (y, area.top, area.bottom) } else { (x, area.left, area.right) };
+        let len = (b - a).max(1);
+        // Ninguno de los dos se queda con menos de unas pocas filas o columnas.
+        let min = if down { 4 * self.fonts.ch } else { 20 * self.fonts.cw } + 2 * self.pad();
+        let at = ((pos - a).clamp(min.min(len / 2), (len - min).max(len / 2)) as f32 / len as f32).clamp(0.05, 0.95);
+        if let Node::Split { at: cur, .. } = self.tabs[self.active].layout.at_path(&path) {
+            if (*cur - at).abs() > f32::EPSILON {
+                *cur = at;
+                self.on_size();
+            }
+        }
     }
 
     // ------------------------------------------------------------ pestañas
@@ -791,37 +1344,41 @@ impl App {
 
     /// Pestaña nueva en `cwd`; con `run`, la shell lo ejecuta como su primera orden.
     fn new_tab_in(&mut self, cwd: Option<String>, run: Option<&str>) -> bool {
-        let (cols, rows) = self.grid_size_for(self.tabs.len() + 1);
-        let lucqa = self.cmd.to_lowercase().contains("lucqa");
-        if let (Some(r), true) = (run, lucqa) {
-            env::set_var("LUCQA_RUN", r);
-        }
-        let spawned = Pty::spawn(&self.cmd, cols as i16, rows as i16, cwd.as_deref());
-        env::remove_var("LUCQA_RUN");
-        let pty = match spawned {
-            Ok(p) => p,
-            Err(e) => {
-                unsafe { MessageBoxW(self.hwnd, wide(&e.to_string()).as_ptr(), wide("lucqa-term").as_ptr(), 0x10) };
-                return false;
-            }
-        };
+        let area = self.area_for(self.tabs.len() + 1);
+        let (cols, rows) = self.grid_of(&area);
+        let Some(pane) = self.spawn_pane(cwd, run, cols, rows) else { return false };
         let id = self.next_id;
         self.next_id += 1;
-        let sh = Arc::new(Shared { id, term: Mutex::new(Term::new(cols, rows)), pty, dirty: AtomicBool::new(false) });
-        spawn_reader(sh.clone(), self.hwnd);
-        let (waiter, hwnd) = (sh.clone(), self.hwnd);
-        thread::spawn(move || {
-            waiter.pty.wait_exit();
-            unsafe { PostMessageW(hwnd, WM_APP_EXIT, waiter.id, 0) }; // la shell terminó
-        });
-        // Sin carpeta pedida, la de la terminal (hasta que la shell diga la suya).
-        let cwd = cwd.or_else(|| env::current_dir().ok().map(|d| d.display().to_string()));
-        self.tabs.push(Tab { sh, scroll: 0, sel: None, title: "lucqa".into(), cwd, progress: (0, 0), busy_since: Instant::now(), name: None,
-            agent: agents::Agent::No, glyph: String::new(), anim_at: Instant::now(), flips: 0, since: Instant::now(),
-            unseen: false, left_check: None, stats: None });
+        self.tabs.push(Tab { id, layout: Node::Leaf(pane.sh.id), panes: vec![pane], focus: 0, name: None });
         self.switch_to(self.tabs.len() - 1);
         self.on_size();
         true
+    }
+
+    /// Todos los paneles, por orden: (pestaña, panel).
+    fn all_panes(&self) -> Vec<(usize, usize)> {
+        self.tabs.iter().enumerate().flat_map(|(i, t)| (0..t.panes.len()).map(move |p| (i, p))).collect()
+    }
+
+    /// Ctrl+Mayús+A: al siguiente panel (por orden, tras el de ahora) cuyo agente pide
+    /// algo; si ninguno, al siguiente que terminó sin que se viera. El de ahora va el último,
+    /// así que pulsarlo una y otra vez recorre todos los que esperan.
+    fn next_agent(&mut self) {
+        let all = self.all_panes();
+        let states: Vec<_> = all.iter().map(|&(i, p)| (self.tabs[i].panes[p].agent, self.tabs[i].panes[p].unseen)).collect();
+        let cur = all.iter().position(|&(i, p)| i == self.active && p == self.tabs[i].focus).unwrap_or(0);
+        if let Some(k) = crate::status::next_needing(&states, cur) {
+            let (i, p) = all[k];
+            self.go_pane(i, p);
+        }
+    }
+
+    /// A la pestaña `i` y su panel `p`.
+    fn go_pane(&mut self, i: usize, p: usize) {
+        if i < self.tabs.len() && p < self.tabs[i].panes.len() {
+            self.switch_to(i);
+            self.focus_pane(p);
+        }
     }
 
     fn switch_to(&mut self, i: usize) {
@@ -840,18 +1397,62 @@ impl App {
 
     fn close_tab(&mut self, i: usize) {
         if let Some(t) = self.tabs.get(i) {
-            t.sh.pty.kill(); // su hilo de espera avisará con WM_APP_EXIT
+            for p in &t.panes {
+                p.sh.pty.kill(); // su hilo de espera avisará con WM_APP_EXIT
+            }
         }
     }
 
+    /// La shell `id` terminó: se va su panel (y su pestaña, si era el único).
     fn remove_tab(&mut self, id: usize) {
-        let Some(i) = self.tabs.iter().position(|t| t.sh.id == id) else { return };
-        if self.rename.as_ref().is_some_and(|r| r.id == id) {
+        let Some((i, pi)) = self.find_pane(id) else { return };
+        // Lo que guardaba la posición de una pestaña o un panel deja de valer (arrastrarla con
+        // el ratón cuando se cierra tiraba la terminal entera).
+        if self.drag_tab.is_some() || self.selecting || self.mouse_btn.is_some() || self.sep_drag.is_some() {
+            self.drag_tab = None;
+            self.selecting = false;
+            self.mouse_btn = None;
+            self.sep_drag = None;
+            self.stop_autoscroll();
+            unsafe { ReleaseCapture() };
+        }
+        if self.tabs[i].panes.len() > 1 {
+            let tab = &mut self.tabs[i];
+            let pane = tab.panes.remove(pi);
+            tab.layout.remove(id);
+            if tab.focus > pi || tab.focus >= tab.panes.len() {
+                tab.focus = tab.focus.saturating_sub(1);
+            }
+            thread::spawn(move || pane.sh.pty.close());
+            self.side_hover = None;
+            if i == self.active {
+                self.find = None;
+                self.hover = None;
+                self.sync_title();
+                self.update_taskbar();
+            }
+            self.on_size();
+            return;
+        }
+        if self.rename.as_ref().is_some_and(|r| r.id == self.tabs[i].id) {
             self.rename = None; // se cerró mientras se le cambiaba el nombre
+        }
+        self.side_hover = None;
+        self.bar_hover = None;
+        if let Some(m) = &mut self.menu {
+            if m.tab == i {
+                self.menu = None; // su pestaña ya no está
+            } else if m.tab > i {
+                m.tab -= 1;
+            }
         }
         let tab = self.tabs.remove(i);
         // Cerrar la pseudoconsola libera su conhost; puede esperar, así que en otro hilo.
-        thread::spawn(move || tab.sh.pty.close());
+        thread::spawn(move || {
+            for p in tab.panes {
+                p.sh.pty.close();
+            }
+        });
         if self.tabs.is_empty() {
             self.save_session(); // se cerraron todas: no hay nada que recuperar
             unsafe { DestroyWindow(self.hwnd) };
@@ -1002,7 +1603,7 @@ impl App {
 
     /// Arrastrando una pestaña: pasa al hueco que hay bajo el ratón.
     fn drag_to(&mut self, x: i32) {
-        let Some(i) = self.drag_tab else { return };
+        let Some(i) = self.drag_tab.filter(|&i| i < self.tabs.len()) else { return };
         let b = self.bar();
         let j = ((x - b.tab0).max(0) / b.tab_w.max(1)) as usize;
         let j = j.min(self.tabs.len() - 1);
@@ -1063,8 +1664,14 @@ impl App {
                 c(1, '\u{E710}', "Nueva pestaña", "Ctrl+Mayús+T"),
                 Item::Sub { icon: '\u{E756}', text: "Nueva pestaña SSH".into(), items: self.ssh_items() },
                 c(13, '\u{E8AC}', "Cambiar nombre de la pestaña", "Doble clic"),
-                c(2, '\u{E711}', "Cerrar pestaña", "Ctrl+Mayús+W"),
+                c(2, '\u{E711}', "Cerrar pestaña", if self.tabs[self.active].panes.len() > 1 { "" } else { "Ctrl+Mayús+W" }),
                 Item::Sep,
+                c(16, '\u{EA8F}', "Ir al agente que te necesita", "Ctrl+Mayús+A"),
+                c(17, '\u{E8FD}', if self.side { "Ocultar la lista de agentes" } else { "Lista de agentes" }, "Ctrl+Mayús+B"),
+                c(22, '\u{E756}', "Paleta de órdenes", "Ctrl+Mayús+P"),
+                Item::Sep,
+                c(18, '\u{E745}', "Dividir a la derecha", "Alt+Mayús++"),
+                c(19, '\u{E74B}', "Dividir abajo", "Alt+Mayús+-"),
                 c(3, '\u{E721}', "Buscar", "Ctrl+Mayús+F"),
                 c(4, '\u{E8C8}', "Copiar", "Ctrl+Mayús+C"),
                 c(5, '\u{E77F}', "Pegar", "Ctrl+V"),
@@ -1123,6 +1730,12 @@ impl App {
         match id {
             11 => self.edit_ssh_config(),
             13 => self.start_rename(tab),
+            16 => self.next_agent(),
+            17 => self.toggle_side(),
+            18 => self.split(false),
+            19 => self.split(true),
+            20 => self.close_pane(),
+            22 => self.toggle_palette(),
             15 => {
                 if let Some(t) = self.tabs.get(tab) {
                     let st = agents::stats(t.sh.pty.job, None);
@@ -1167,23 +1780,43 @@ impl App {
     // ------------------------------------------------------------ avisos de la shell
 
     fn on_dirty(&mut self, id: usize) {
-        let Some(i) = self.tabs.iter().position(|t| t.sh.id == id) else { return };
+        let Some((i, pi)) = self.find_pane(id) else { return };
         let (hwnd, focused, active) = (self.hwnd, self.focused, self.active);
-        let tab = &mut self.tabs[i];
+        let is_focus = self.tabs[i].focus == pi;
+        let tab = &mut self.tabs[i].panes[pi];
         tab.sh.dirty.store(false, Ordering::Release);
-        let (title, cwd, progress, bell, notify) = {
+        let (title, cwd, progress, bell, notify, reports) = {
             let mut t = tab.sh.term();
-            (t.title.take(), t.cwd.take(), t.progress.take(), std::mem::take(&mut t.bell), t.notify.take())
+            (t.title.take(), t.cwd.take(), t.progress.take(), std::mem::take(&mut t.bell), t.notify.take(), std::mem::take(&mut t.reports))
         };
         let mut bar_changed = title.as_ref().is_some_and(|t| *t != tab.title) || progress.is_some();
-        let looking = focused && i == active;
+        let looking = focused && i == active && is_focus;
         let mut tell: Option<(&str, String)> = None; // aviso de Windows: (qué pasó, texto)
+        // Lo que el programa dice de sí mismo (OSC 7501) manda sobre lo que se adivina.
+        for r in &reports {
+            let Some(a) = tab.said.apply(r) else { continue };
+            if a == agents::Agent::Waiting && !looking {
+                tell = Some(("te necesita", tab.said.waiting_text(r)));
+            }
+            if a != tab.agent {
+                tab.agent = a;
+                tab.since = Instant::now();
+                tab.unseen = matches!(a, agents::Agent::Waiting | agents::Agent::Done) && !looking;
+                bar_changed = true;
+                if a == agents::Agent::Done && tab.unseen {
+                    tell = Some(("terminó", r.msg.clone()));
+                }
+            }
+        }
         if let Some(t) = title {
             // Título vacío (OSC 0 sin texto, como al salir de Claude Code) = el de siempre.
             tab.title = if t.trim().is_empty() { "lucqa".into() } else { t };
-            // El símbolo de estado: si cambia una y otra vez, el agente está trabajando.
+            // El símbolo de estado: si cambia una y otra vez, el agente está trabajando
+            // (salvo que el programa ya diga en qué está).
             let g = status_of(tab_label(&tab.title)).unwrap_or("").to_string();
-            if g.is_empty() {
+            if tab.said.on {
+                tab.flips = 0;
+            } else if g.is_empty() {
                 if tab.agent != agents::Agent::No {
                     tab.agent = agents::Agent::No; // el agente salió
                     tab.unseen = false;
@@ -1204,7 +1837,7 @@ impl App {
             tab.glyph = g;
         }
         // Campanita o notificación de un agente: pide algo.
-        if (bell || notify.is_some()) && (tab.agent != agents::Agent::No || !tab.glyph.is_empty()) {
+        if (bell || notify.is_some()) && !tab.said.on && (tab.agent != agents::Agent::No || !tab.glyph.is_empty()) {
             tab.agent = agents::Agent::Waiting;
             tab.since = Instant::now();
             tab.unseen = !looking;
@@ -1223,7 +1856,7 @@ impl App {
                 unsafe { SetTimer(hwnd, TIMER_BUSY, BUSY_DELAY.as_millis() as u32 + 50, null()) };
             }
             // Un "falló" con la ventana delante no hace falta: ya se está viendo.
-            tab.progress = if p.0 == 2 && focused && i == active { (0, 0) } else { p };
+            tab.progress = if p.0 == 2 && looking { (0, 0) } else { p };
         }
         if bell && !focused {
             let fi = FLASHWINFO {
@@ -1239,21 +1872,30 @@ impl App {
             self.update_taskbar();
         }
         if let Some((what, body)) = tell {
-            self.agent_notify(i, what, &body);
+            self.agent_notify(i, id, what, &body);
         }
         if i == self.active {
-            self.sync_title();
-            if self.find.is_some() {
-                self.refresh_find(false);
+            if is_focus {
+                self.sync_title();
+                if self.find.is_some() {
+                    self.refresh_find(false);
+                }
             }
-            if self.tab().sh.term().sync {
+            if self.tabs[i].panes[pi].sh.term().sync {
+                crate::trace::trace!("dirty\ttab={id}\tdefer(sync)");
                 // El programa está a mitad de un fotograma (2026): se pinta al terminar,
-                // o dentro de 100 ms si no termina nunca.
-                unsafe { SetTimer(hwnd, TIMER_SYNC, 100, null()) };
+                // o dentro de 100 ms si no termina nunca. El temporizador no se reinicia
+                // con cada lectura: si no, con salida continua no se pintaría nunca.
+                if !self.sync_wait {
+                    self.sync_wait = true;
+                    unsafe { SetTimer(hwnd, TIMER_SYNC, 100, null()) };
+                }
                 return;
             }
+            crate::trace::trace!("dirty\ttab={id}\tinvalidate");
             self.invalidate();
         } else if bar_changed {
+            crate::trace::trace!("dirty\ttab={id}\tbar");
             self.invalidate();
         }
     }
@@ -1305,7 +1947,14 @@ impl App {
             tab.sel = None;
             unsafe { InvalidateRect(self.hwnd, null(), 0) };
         }
+        let _ = tab.sh.key_at.compare_exchange(0, crate::trace::ms(), Ordering::AcqRel, Ordering::Relaxed);
+        let t0 = crate::trace::now();
         tab.sh.pty.write(data);
+        let ms = t0.elapsed().as_millis();
+        if ms >= 1000 {
+            crate::trace::slow!("pestaña {}: enviar {} bytes de teclado tardó {:.1} s (la ventana esperaba)", tab.sh.id, data.len(), ms as f64 / 1000.0);
+        }
+        crate::trace::trace!("key\ttab={}\tn={}\twrite_ms={:.2}", tab.sh.id, data.len(), t0.elapsed().as_secs_f64() * 1e3);
     }
 
     fn on_char(&mut self, u: u16) {
@@ -1348,11 +1997,14 @@ impl App {
 
     fn on_key(&mut self, vk: usize) -> Option<isize> {
         let (ctrl, shift, alt) = (key(VK_CONTROL), key(VK_SHIFT), key(VK_MENU));
+        // AltGr llega como Ctrl+Alt: con Alt pulsado nada es un atajo de Ctrl (si no, AltGr+'+'
+        // para escribir ~ en el teclado latinoamericano agrandaba la letra).
+        let ctrl_only = ctrl && !alt;
         if alt && vk == VK_F4 {
             return None; // Alt+F4 cierra
         }
         if self.rename.is_some() {
-            self.rename_key(vk, ctrl);
+            self.rename_key(vk, ctrl_only);
             return Some(0);
         }
         // Ctrl+, abre y cierra las opciones (como en Windows Terminal y VS Code).
@@ -1365,18 +2017,42 @@ impl App {
             self.menu_key(vk, shift);
             return Some(0);
         }
-        // Atajos propios de la terminal: Ctrl+Mayús+C/V/T/W/F
-        if ctrl && shift && matches!(vk as u8, b'C' | b'V' | b'T' | b'W' | b'F') {
+        // Ctrl+Mayús+P abre y cierra la paleta; abierta, las teclas son suyas.
+        if ctrl_only && shift && vk == b'P' as usize {
+            self.eat_char();
+            self.toggle_palette();
+            return Some(0);
+        }
+        if self.palette.is_some() {
+            self.palette_key(vk, ctrl, shift);
+            return Some(0);
+        }
+        // Atajos propios de la terminal: Ctrl+Mayús+C/V/T/W/F/A/B
+        if ctrl_only && shift && matches!(vk as u8, b'C' | b'V' | b'T' | b'W' | b'F' | b'A' | b'B') {
             self.eat_char();
             match vk as u8 {
+                b'A' => self.next_agent(),
+                b'B' => self.toggle_side(),
                 b'C' => self.copy(),
                 b'V' => self.paste(),
                 b'T' => {
                     self.new_tab();
                 }
-                b'W' => self.close_tab(self.active),
+                b'W' => self.close_pane(),
                 _ => self.toggle_find(),
             }
+            return Some(0);
+        }
+        // Paneles: Alt+Mayús++ a la derecha, Alt+Mayús+- abajo (como Windows Terminal);
+        // Alt+flechas, al de al lado (solo si hay más de uno: si no, Alt+flecha es del programa).
+        if alt && !ctrl && shift && matches!(vk, VK_OEM_PLUS | VK_OEM_MINUS | VK_ADD | VK_SUBTRACT) {
+            self.eat_char();
+            self.split(matches!(vk, VK_OEM_MINUS | VK_SUBTRACT));
+            return Some(0);
+        }
+        if alt && !ctrl && !shift && matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) && self.tabs[self.active].panes.len() > 1 {
+            self.eat_char();
+            self.focus_dir(vk);
             return Some(0);
         }
         // Ctrl+V pega, como en Windows Terminal (también capturas: ver paste). En vim y
@@ -1386,7 +2062,7 @@ impl App {
             self.paste();
             return Some(0);
         }
-        if ctrl && vk == VK_TAB && self.tabs.len() > 1 {
+        if ctrl_only && vk == VK_TAB && self.tabs.len() > 1 {
             self.eat_char();
             let n = self.tabs.len();
             self.switch_to(if shift { (self.active + n - 1) % n } else { (self.active + 1) % n });
@@ -1410,7 +2086,7 @@ impl App {
             }
         }
         // Ctrl+Mayús+↑/↓: saltar al prompt anterior/siguiente (marcas OSC 133 de la shell).
-        if ctrl && shift && (vk == VK_UP || vk == VK_DOWN) {
+        if ctrl_only && shift && (vk == VK_UP || vk == VK_DOWN) {
             self.eat_char();
             self.jump_prompt(vk == VK_UP);
             return Some(0);
@@ -1420,7 +2096,7 @@ impl App {
             self.scroll_by(if vk == VK_PRIOR { page } else { -page });
             return Some(0);
         }
-        if ctrl && matches!(vk, VK_OEM_PLUS | VK_OEM_MINUS | 0x30) {
+        if ctrl_only && matches!(vk, VK_OEM_PLUS | VK_OEM_MINUS | 0x30) {
             self.eat_char();
             self.zoom(match vk {
                 VK_OEM_PLUS => 1,
@@ -1475,7 +2151,138 @@ impl App {
         let max = self.tab().sh.term().scrollback.len() as i32;
         let tab = self.tab_mut();
         tab.scroll = (tab.scroll as i32 + lines).clamp(0, max) as usize;
+        self.show_scrollbar();
         self.invalidate();
+    }
+
+    /// Muestra la barra de desplazamiento un rato (se esconde sola).
+    fn show_scrollbar(&mut self) {
+        self.sb_until = Some(Instant::now() + SCROLLBAR_SHOW);
+        unsafe { SetTimer(self.hwnd, TIMER_SCROLLBAR, SCROLLBAR_SHOW.as_millis() as u32 + 50, null()) };
+    }
+
+    /// Pide WM_MOUSELEAVE (para saber cuándo el ratón sale de la ventana).
+    fn track_leave(&mut self) {
+        if !self.tracking {
+            let mut t = TrackMouse { size: std::mem::size_of::<TrackMouse>() as u32, flags: TME_LEAVE, hwnd: self.hwnd, hover: 0 };
+            unsafe { TrackMouseEvent(&mut t) };
+            self.tracking = true;
+        }
+    }
+
+    /// Barra de desplazamiento: (zona sensible, pulgar). None si no hay historial.
+    /// Va en el margen derecho, sin tapar el texto.
+    fn scrollbar(&self) -> Option<(RECT, RECT)> {
+        let (sb, rows, cols) = {
+            let t = self.tab().sh.term();
+            (t.scrollback.len(), t.rows, t.cols)
+        };
+        if sb == 0 {
+            return None;
+        }
+        let rc = self.tab().rect;
+        let text_end = self.org().0 + cols as i32 * self.fonts.cw;
+        let left = (rc.right - self.s(PAD + SB_EXTRA)).max(text_end).min(rc.right - self.s(8));
+        let zone = RECT { left, top: self.top(), right: rc.right, bottom: rc.bottom - self.s(4) };
+        let h = zone.bottom - zone.top;
+        if h <= 0 {
+            return None;
+        }
+        let th = ((h as i64 * rows as i64 / (sb + rows) as i64) as i32).max(self.s(28)).min(h);
+        let first = sb - self.tab().scroll.min(sb);
+        let y = zone.top + ((h - th) as i64 * first as i64 / sb as i64) as i32;
+        Some((zone, RECT { top: y, bottom: y + th, ..zone }))
+    }
+
+    fn on_scrollbar(&self, (x, y): (i32, i32)) -> bool {
+        self.scrollbar().is_some_and(|(z, _)| x >= z.left && x < z.right && y >= z.top && y < z.bottom)
+    }
+
+    /// Clic en la barra: en el pulgar, se agarra; en el resto, salta ahí (y se puede
+    /// seguir arrastrando).
+    fn scrollbar_press(&mut self, y: i32) {
+        let Some((_, thumb)) = self.scrollbar() else { return };
+        let th = thumb.bottom - thumb.top;
+        let grab = if y >= thumb.top && y < thumb.bottom { y - thumb.top } else { th / 2 };
+        self.sb_drag = Some(grab);
+        self.tab_mut().sel = None;
+        unsafe { SetCapture(self.hwnd) };
+        self.scrollbar_drag(y);
+    }
+
+    fn scrollbar_drag(&mut self, y: i32) {
+        let (Some(grab), Some((zone, thumb))) = (self.sb_drag, self.scrollbar()) else { return };
+        let sb = self.tab().sh.term().scrollback.len();
+        let free = (zone.bottom - zone.top) - (thumb.bottom - thumb.top);
+        let first = if free <= 0 {
+            sb
+        } else {
+            let pos = (y - grab - zone.top).clamp(0, free) as i64;
+            ((pos * sb as i64 + free as i64 / 2) / free as i64) as usize
+        };
+        let scroll = sb - first.min(sb);
+        if scroll != self.tab().scroll {
+            self.tab_mut().scroll = scroll;
+        }
+        self.show_scrollbar();
+        self.invalidate();
+    }
+
+    /// Dibuja la barra (o borra la que había). Va encima de todo lo demás del texto.
+    fn draw_scrollbar(&self, dc: isize) {
+        let Some((zone, thumb)) = self.scrollbar() else {
+            return;
+        };
+        fill(dc, &zone, rgb(BG));
+        let active = self.sb_drag.is_some() || self.sb_hover;
+        let visible = active || self.tab().scroll > 0 || self.sb_until.is_some_and(|t| Instant::now() < t);
+        if !visible {
+            return;
+        }
+        // Siempre dentro de la zona (que se borra entera en cada repintado).
+        let right = zone.right - self.s(3);
+        let width = (if active { self.s(8) } else { self.s(5) }).min(right - zone.left).max(1);
+        let r = RECT { left: right - width, top: thumb.top + self.s(2), right, bottom: thumb.bottom - self.s(2) };
+        if active {
+            round_fill(dc, &RECT { left: r.left, top: zone.top, right, bottom: zone.bottom }, width / 2, rgb(TAB_BG));
+        }
+        round_fill(dc, &r, width / 2, rgb(if active { TAB_DIM } else { 0x464A66 }));
+    }
+
+    /// Líneas a desplazar cuando se selecciona con el ratón fuera del texto: positivas
+    /// hacia arriba (más rápido cuanto más lejos). None si el ratón está sobre el texto.
+    fn autoscroll_lines(&self) -> Option<i32> {
+        let y = xy(self.sel_at).1;
+        let top = self.top();
+        let bottom = top + self.tab().sh.term().rows as i32 * self.fonts.ch;
+        let ch = self.fonts.ch.max(1);
+        if y < top {
+            Some((1 + (top - y) / ch).min(10))
+        } else if y >= bottom {
+            Some(-(1 + (y - bottom) / ch).min(10))
+        } else {
+            None
+        }
+    }
+
+    fn autoscroll_step(&mut self) {
+        let lines = self.autoscroll_lines().filter(|_| self.selecting);
+        let Some(lines) = lines else {
+            self.stop_autoscroll();
+            return;
+        };
+        self.scroll_by(lines);
+        let p = self.cell_at(self.sel_at);
+        if let Some((a, _)) = self.tab().sel {
+            self.tab_mut().sel = Some((a, p));
+        }
+    }
+
+    fn stop_autoscroll(&mut self) {
+        if self.autoscroll {
+            self.autoscroll = false;
+            unsafe { KillTimer(self.hwnd, TIMER_AUTOSCROLL) };
+        }
     }
 
     /// Desplaza la vista para que el prompt anterior (o siguiente) quede arriba.
@@ -1495,10 +2302,12 @@ impl App {
         match target {
             Some(s) => {
                 self.tab_mut().scroll = s;
+                self.show_scrollbar();
                 self.invalidate();
             }
             None if !up => {
                 self.tab_mut().scroll = 0;
+                self.show_scrollbar();
                 self.invalidate();
             }
             None => {}
@@ -1515,6 +2324,7 @@ impl App {
 
     /// Ctrl+,: la ▾ con Opciones ya abierto (o lo cierra si había un menú).
     fn toggle_opts(&mut self) {
+        self.palette = None;
         if self.menu.take().is_some() {
             self.invalidate();
             return;
@@ -1597,6 +2407,11 @@ impl App {
                 self.fonts = Fonts::new(self.dpi, self.pt);
                 self.on_size();
             }
+            "LUCQA_AGENT_LIST" => {
+                self.side = env::var("LUCQA_AGENT_LIST").is_ok_and(|v| v.trim() == "1");
+                self.side_hover = None;
+                self.on_size();
+            }
             "LUCQA_QUAKE_HEIGHT" if self.quake && self.slide.is_none() && unsafe { IsWindowVisible(self.hwnd) } != 0 => {
                 let r = Self::quake_rect();
                 unsafe {
@@ -1622,16 +2437,20 @@ impl App {
         let (focused, active) = (self.focused, self.active);
         let (mut busy, mut changed) = (false, false);
         let mut tell = Vec::new();
-        for (i, t) in self.tabs.iter_mut().enumerate() {
-            if t.agent == agents::Agent::Working {
+        let panes = self.tabs.iter_mut().enumerate().flat_map(|(i, tab)| {
+            let f = tab.focus;
+            tab.panes.iter_mut().enumerate().map(move |(pi, p)| (i, pi == f, p))
+        });
+        for (i, is_focus, t) in panes {
+            if t.agent == agents::Agent::Working && !t.said.on {
                 if t.anim_at.elapsed() >= agents::IDLE_AFTER {
                     t.agent = agents::Agent::Done;
                     t.since = Instant::now();
                     t.flips = 0;
-                    t.unseen = !(focused && i == active);
+                    t.unseen = !(focused && i == active && is_focus);
                     changed = true;
                     if t.unseen {
-                        tell.push((i, "terminó", String::new()));
+                        tell.push((i, t.sh.id, "terminó", String::new()));
                     }
                 } else {
                     busy = true;
@@ -1650,7 +2469,7 @@ impl App {
                             let mem: u64 = left.iter().map(|p| p.mem).sum();
                             let names = left.iter().take(3).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
                             let n = left.len();
-                            tell.push((i, "dejó procesos vivos", format!("{n} {} ({}): {names}. Clic derecho en la pestaña para terminarlos.", if n == 1 { "proceso" } else { "procesos" }, agents::mb(mem))));
+                            tell.push((i, t.sh.id, "dejó procesos vivos", format!("{n} {} ({}): {names}. Clic derecho en la pestaña para terminarlos.", if n == 1 { "proceso" } else { "procesos" }, agents::mb(mem))));
                         }
                     }
                 }
@@ -1659,8 +2478,8 @@ impl App {
         if !busy {
             unsafe { KillTimer(self.hwnd, TIMER_AGENT) };
         }
-        for (i, what, body) in tell {
-            self.agent_notify(i, what, &body);
+        for (i, id, what, body) in tell {
+            self.agent_notify(i, id, what, &body);
         }
         if changed {
             self.update_taskbar();
@@ -1668,15 +2487,16 @@ impl App {
         }
     }
 
-    /// Aviso de Windows sobre la pestaña `i` (si no se ha desactivado en Opciones).
-    fn agent_notify(&mut self, i: usize, what: &str, body: &str) {
+    /// Aviso de Windows sobre el panel `id` de la pestaña `i` (si no se ha desactivado en
+    /// Opciones).
+    fn agent_notify(&mut self, i: usize, id: usize, what: &str, body: &str) {
         if env::var("LUCQA_AGENT_NOTIFY").is_ok_and(|v| v.trim() == "0") || self.quake && self.tabs.len() == 1 && self.focused {
             return;
         }
-        let Some(t) = self.tabs.get(i) else { return };
-        let who = t.name.clone().unwrap_or_else(|| strip_status(tab_label(&t.title)).to_string());
+        let Some(tab) = self.tabs.get(i) else { return };
+        let Some(t) = tab.pane_index(id).map(|p| &tab.panes[p]) else { return };
+        let who = tab.name.clone().unwrap_or_else(|| strip_status(tab_label(&t.title)).to_string());
         let body = if body.is_empty() { t.cwd.clone().unwrap_or_default() } else { body.to_string() };
-        let id = t.sh.id;
         let tray = self.tray.get_or_insert_with(|| agents::Tray::new(self.hwnd, WM_APP_TRAY));
         tray.notify(id, &format!("{who} {what}"), &body);
         if !self.focused {
@@ -1701,9 +2521,9 @@ impl App {
             }
             SetForegroundWindow(self.hwnd);
         }
-        if let Some(i) = id.and_then(|id| self.tabs.iter().position(|t| t.sh.id == id)) {
-            self.switch_to(i);
-            self.tabs[i].unseen = false;
+        if let Some((i, p)) = id.and_then(|id| self.find_pane(id)) {
+            self.go_pane(i, p);
+            self.tabs[i].panes[p].unseen = false;
         }
         self.invalidate();
     }
@@ -1802,7 +2622,12 @@ impl App {
     /// Cada pocos segundos: si las pestañas cambiaron (carpeta, nombre, agente…), se guarda
     /// la sesión ya, sin esperar a cerrar la ventana.
     fn autosave(&mut self) {
-        let sig = agents::signature(self.tabs.iter().map(|t| (t.cwd.as_deref(), t.title.as_str(), t.name.as_deref(), t.agent != agents::Agent::No)), self.active);
+        let panes = self.tabs.iter().flat_map(|t| t.panes.iter().map(move |p| (p.cwd.as_deref(), p.title.as_str(), t.name.as_deref(), p.agent != agents::Agent::No)));
+        let mut sig = agents::signature(panes, self.active);
+        // También cómo se reparten y cuál es el panel activo de cada pestaña.
+        for t in &self.tabs {
+            sig += &format!("\n{} {}", t.layout.encode(&|id| t.pane_index(id).unwrap_or(0)), t.focus);
+        }
         if sig != self.session_sig {
             self.session_sig = sig;
             self.save_session();
@@ -1811,25 +2636,34 @@ impl App {
 
     /// Al cerrar la ventana: sus pestañas, para abrirlas igual la próxima vez.
     fn save_session(&mut self) {
-        if self.quake || !self.cmd.to_lowercase().contains("lucqa") {
+        // La ventana de diagnóstico no pisa la sesión guardada de la normal.
+        if crate::trace::on() || self.quake || !self.cmd.to_lowercase().contains("lucqa") {
             return;
         }
-        let info: Vec<(String, String, Option<agents::Kind>)> = self
-            .tabs
+        // Cada panel se guarda como una pestaña: al volver no se pierde ninguna terminal ni
+        // la conversación de su agente (aunque los paneles ya no salen juntos).
+        let all = self.all_panes();
+        let info: Vec<(String, String, Option<agents::Kind>)> = all
             .iter()
-            .map(|t| {
+            .map(|&(i, p)| {
+                let t = &self.tabs[i].panes[p];
                 let st = agents::stats(t.sh.pty.job, None);
                 (t.cwd.clone().unwrap_or_default(), strip_status(tab_label(&t.title)).to_string(), agents::agent_kind(&st.procs))
             })
             .collect();
         let runs = agents::resume_commands(&info);
-        let saved: Vec<agents::Saved> = self
-            .tabs
+        let saved: Vec<agents::Saved> = all
             .iter()
             .zip(info.into_iter().zip(runs))
-            .map(|(t, ((cwd, _, _), run))| agents::Saved { cwd, name: t.name.clone(), run })
+            .map(|(&(i, p), ((cwd, _, _), run))| {
+                let t = &self.tabs[i];
+                let first = p == 0;
+                let layout = (first && t.panes.len() > 1).then(|| t.layout.encode(&|id| t.pane_index(id).unwrap_or(0)));
+                agents::Saved { cwd, name: if first { t.name.clone() } else { None }, run, layout }
+            })
             .collect();
-        agents::save(&saved, self.active);
+        let active = all.iter().position(|&(i, p)| i == self.active && p == self.tabs[i].focus).unwrap_or(0);
+        agents::save(&saved, active);
     }
 
     /// Al abrir: las pestañas de la última vez (Opciones → «Al abrir, restaurar»).
@@ -1839,19 +2673,49 @@ impl App {
             return false;
         }
         let Some((saved, active)) = agents::load() else { return false };
-        for s in saved {
-            let cwd = (!s.cwd.is_empty() && std::path::Path::new(&s.cwd).is_dir()).then_some(s.cwd);
-            let run = if mode.trim().is_empty() { s.run.as_deref() } else { None };
-            if self.new_tab_in(cwd, run) {
-                if let Some(t) = self.tabs.last_mut() {
-                    t.name = s.name;
-                }
+        let dir = |s: &agents::Saved| (!s.cwd.is_empty() && std::path::Path::new(&s.cwd).is_dir()).then(|| s.cwd.clone());
+        let run_of = |s: &agents::Saved| if mode.trim().is_empty() { s.run.clone() } else { None };
+        // Dónde quedó cada línea guardada: (pestaña, panel), para volver a la activa.
+        let mut place: Vec<Option<(usize, usize)>> = vec![None; saved.len()];
+        let mut k = 0;
+        while k < saved.len() {
+            let s = &saved[k];
+            // Una pestaña con paneles ocupa varias líneas seguidas.
+            let group = s.layout.as_deref().and_then(Node::decode).filter(|(_, n)| k + n <= saved.len());
+            let n = group.as_ref().map_or(1, |g| g.1);
+            if !self.new_tab_in(dir(s), run_of(s).as_deref()) {
+                k += n;
+                continue;
             }
+            let ti = self.tabs.len() - 1;
+            self.tabs[ti].name = s.name.clone();
+            place[k] = Some((ti, 0));
+            if let Some((mut layout, n)) = group {
+                let (cols, rows) = self.grid_of(&self.area());
+                let mut ids = vec![Some(self.tabs[ti].panes[0].sh.id)];
+                for j in 1..n {
+                    let s = &saved[k + j];
+                    let pane = self.spawn_pane(dir(s), run_of(s).as_deref(), cols, rows);
+                    ids.push(pane.as_ref().map(|p| p.sh.id));
+                    if let Some(pane) = pane {
+                        self.tabs[ti].panes.push(pane);
+                        place[k + j] = Some((ti, self.tabs[ti].panes.len() - 1));
+                    } else {
+                        layout.remove(j); // no arrancó: su hermano ocupa su sitio
+                    }
+                }
+                layout.map(&|j| ids[j].unwrap_or(0));
+                self.tabs[ti].layout = layout;
+            }
+            k += n;
         }
         if self.tabs.is_empty() {
             return false;
         }
-        self.switch_to(active.min(self.tabs.len() - 1));
+        let (ti, pi) = place.get(active).copied().flatten().unwrap_or((self.tabs.len() - 1, 0));
+        self.switch_to(ti);
+        self.tabs[ti].focus = pi;
+        self.on_size();
         self.sync_title();
         true
     }
@@ -1860,7 +2724,7 @@ impl App {
 
     fn rename_index(&self) -> Option<usize> {
         let id = self.rename.as_ref()?.id;
-        self.tabs.iter().position(|t| t.sh.id == id)
+        self.tabs.iter().position(|t| t.id == id)
     }
 
     /// Doble clic en una pestaña o «Cambiar nombre»: se escribe en la propia pestaña.
@@ -1869,7 +2733,7 @@ impl App {
         self.menu = None;
         let Some(t) = self.tabs.get(i) else { return };
         let text = t.name.clone().unwrap_or_else(|| strip_status(tab_label(&t.title)).to_string());
-        self.rename = Some(Rename { id: t.sh.id, text, all: true, high: 0 });
+        self.rename = Some(Rename { id: t.id, text, all: true, high: 0 });
         self.invalidate();
     }
 
@@ -1877,7 +2741,7 @@ impl App {
     fn end_rename(&mut self, keep: bool) {
         let Some(r) = self.rename.take() else { return };
         if keep {
-            if let Some(t) = self.tabs.iter_mut().find(|t| t.sh.id == r.id) {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == r.id) {
                 let n = r.text.trim();
                 t.name = (!n.is_empty()).then(|| n.to_string());
             }
@@ -2060,6 +2924,7 @@ impl App {
         let first = sb - tab.scroll.min(sb);
         if li < first || li >= first + rows {
             tab.scroll = sb - li.saturating_sub(rows / 2).min(sb);
+            self.show_scrollbar();
         }
     }
 
@@ -2067,9 +2932,10 @@ impl App {
 
     fn cell_at(&self, l: isize) -> Pos {
         let (x, y) = xy(l);
+        let (ox, oy) = self.org();
         let t = self.tab().sh.term();
-        let row = ((y - self.top()) / self.fonts.ch).clamp(0, t.rows as i32 - 1) as usize;
-        let col = ((x - self.pad() + self.fonts.cw / 2) / self.fonts.cw).clamp(0, t.cols as i32) as usize;
+        let row = ((y - oy) / self.fonts.ch).clamp(0, t.rows as i32 - 1) as usize;
+        let col = ((x - ox + self.fonts.cw / 2) / self.fonts.cw).clamp(0, t.cols as i32) as usize;
         let first = t.scrollback.len() - self.tab().scroll.min(t.scrollback.len());
         (t.sb_base + (first + row) as u64, col)
     }
@@ -2140,14 +3006,15 @@ impl App {
     /// Enlace bajo el punto: (línea absoluta, (col0, col1), enlace).
     fn link_at(&self, l: isize) -> Option<(u64, (usize, usize), links::Link)> {
         let (x, y) = xy(l);
-        if y < self.top() || x < self.pad() {
+        let (ox, oy) = self.org();
+        if y < oy || x < ox || x >= self.tab().rect.right {
             return None;
         }
         let tab = self.tab();
         let t = tab.sh.term();
-        let row = ((y - self.top()) / self.fonts.ch) as usize;
-        let col = ((x - self.pad()) / self.fonts.cw) as usize;
-        if row >= t.rows {
+        let row = ((y - oy) / self.fonts.ch) as usize;
+        let col = ((x - ox) / self.fonts.cw) as usize;
+        if row >= t.rows || col >= t.cols {
             return None;
         }
         let li = t.scrollback.len() - tab.scroll.min(t.scrollback.len()) + row;
@@ -2203,8 +3070,15 @@ impl App {
             },
             None => return,
         };
-        let mut s = s.replace("\r\n", "\r").replace('\n', "\r");
-        if self.tab().sh.term().bracketed_paste {
+        let (bracketed, editor) = {
+            let t = self.tab().sh.term();
+            (t.bracketed_paste, t.line_editor)
+        };
+        // Saltos de línea: \r como en cualquier terminal; al editor de lucqa, \n (le llega
+        // como Ctrl+Enter), así distingue el pegado del Enter de verdad aunque vayan juntos.
+        let nl = if editor && !bracketed { "\n" } else { "\r" };
+        let mut s = vt::clean_paste(&s).replace("\r\n", "\n").replace('\r', "\n").replace('\n', nl);
+        if bracketed {
             s = format!("\x1b[200~{s}\x1b[201~");
         }
         self.send(s.as_bytes());
@@ -2228,15 +3102,19 @@ impl App {
             unsafe { ScreenToClient(self.hwnd, &mut pt) };
             (x, y) = (pt.x, pt.y);
         }
-        if y < self.bar_h() && self.mouse_btn.is_none() {
+        // Fuera del panel activo (la barra, la lista de agentes, otro panel), el ratón es de
+        // la terminal: salvo que se esté arrastrando con un botón pulsado dentro.
+        let r = self.tab().rect;
+        if self.mouse_btn.is_none() && (y < r.top || y >= r.bottom || x < r.left || x >= r.right) {
             return false;
         }
         let (cols, rows) = {
             let t = self.tab().sh.term();
             (t.cols as i32, t.rows as i32)
         };
-        let col = ((x - self.pad()) / self.fonts.cw).clamp(0, cols - 1) + 1;
-        let row = ((y - self.top()) / self.fonts.ch).clamp(0, rows - 1) + 1;
+        let (ox, oy) = self.org();
+        let col = ((x - ox) / self.fonts.cw).clamp(0, cols - 1) + 1;
+        let row = ((y - oy) / self.fonts.ch).clamp(0, rows - 1) + 1;
         let mods = if key(VK_SHIFT) { 4 } else { 0 } | if key(VK_MENU) { 8 } else { 0 } | if w & MK_CONTROL != 0 { 16 } else { 0 };
         let (code, release) = match m {
             WM_LBUTTONDOWN => (0, false),
@@ -2244,11 +3122,12 @@ impl App {
             WM_RBUTTONDOWN => (2, false),
             WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP => (self.mouse_btn.unwrap_or(0), true),
             WM_MOUSEWHEEL => {
-                let delta = ((w >> 16) & 0xFFFF) as i16;
-                if delta == 0 {
-                    return true;
+                let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
+                let n = self.wheel_steps(delta, 120);
+                if n == 0 {
+                    return true; // touchpad: aún no llega a un paso
                 }
-                (if delta > 0 { 64 } else { 65 }, false)
+                (if n > 0 { 64 } else { 65 }, false)
             }
             _ => {
                 // movimiento: con botón (1002 y 1003) o sin él (solo 1003)
@@ -2412,6 +3291,12 @@ impl App {
     }
 
     fn paint(&mut self) {
+        let t0 = crate::trace::now();
+        self.paint_inner();
+        crate::trace::trace!("paint\ttab={}\tms={:.2}", self.tab().sh.id, t0.elapsed().as_secs_f64() * 1e3);
+    }
+
+    fn paint_inner(&mut self) {
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(self.hwnd, &mut ps);
@@ -2433,32 +3318,89 @@ impl App {
             // dibujar las filas cuya huella cambió (texto, colores, selección, cursor...).
             // Con salida continua (cargo build) casi todo el coste de GDI es dibujar texto.
             // (con un menú abierto se redibuja todo; al cerrarlo cambia la clave y también)
-            let overlay = self.find.is_some() as i32 + 2 * self.menu.is_some() as i32 + 4 * self.tip.is_some() as i32;
-            let key = (w, h, self.fonts.cw, self.fonts.ch, self.bar_h() * 8 + overlay, self.tab().sh.id);
-            let full = key != self.frame_key || self.find.is_some() || self.menu.is_some() || self.tip.is_some();
+            // Huella de la disposición: si cambia (tamaño, letra, paneles, panel activo,
+            // lista de agentes, algo encima del texto), se redibuja todo.
+            let overlay = self.find.is_some() as u64 + 2 * self.menu.is_some() as u64 + 4 * self.tip.is_some() as u64 + 8 * self.palette.is_some() as u64;
+            let mut key: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut mix = |v: u64| key = (key ^ v).wrapping_mul(0x100_0000_01b3);
+            for v in [w as u64, h as u64, self.fonts.cw as u64, self.fonts.ch as u64, self.bar_h() as u64, overlay, self.tab().sh.id as u64, self.side_w() as u64] {
+                mix(v);
+            }
+            for p in &self.tabs[self.active].panes {
+                mix(p.sh.id as u64 ^ (p.rect.left as u64) << 16 ^ (p.rect.top as u64) << 32 ^ (p.rect.right as u64) << 48 ^ p.rect.bottom as u64);
+            }
+            let full = key != self.frame_key || self.find.is_some() || self.menu.is_some() || self.tip.is_some() || self.palette.is_some();
             if full {
                 fill(dc, &rc, rgb(BG));
                 self.frame_key = key;
-                self.row_cache.clear();
+                for p in &mut self.tabs[self.active].panes {
+                    p.row_cache.clear();
+                }
             }
             if self.bar_h() > 0 {
                 self.draw_bar(dc, w);
             }
-
-            let sh = self.tab().sh.clone();
-            let mut t = sh.term();
-            let added = std::mem::take(&mut t.sb_added);
-            let tab = &mut self.tabs[self.active];
-            if tab.scroll > 0 {
-                tab.scroll += added;
+            let n = self.tabs[self.active].panes.len();
+            let focus = self.tabs[self.active].focus;
+            for pi in 0..n {
+                self.paint_pane(dc, pi, pi == focus, full, w);
             }
-            tab.scroll = tab.scroll.min(t.scrollback.len());
-            let scroll = tab.scroll;
-            let first = t.scrollback.len() - scroll;
-            let sel = tab.sel.map(Self::ordered);
-            // Marcas visibles: resultados de búsqueda y enlace bajo el ratón.
-            let (v0, v1) = (t.sb_base + first as u64, t.sb_base + (first + t.rows) as u64);
-            let mut marks: Vec<(u64, usize, usize, u8)> = Vec::new();
+            if n > 1 {
+                // Separadores y una raya de acento arriba del panel activo.
+                let mut seps = Vec::new();
+                self.tabs[self.active].layout.seps(self.area(), self.gap(), &mut Vec::new(), &mut seps);
+                for s in &seps {
+                    fill(dc, &s.line, rgb(TAB_HOVER));
+                }
+                let r = self.tab().rect;
+                fill(dc, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.top + self.s(2) }, rgb(if self.focused { LINK } else { TAB_HOVER }));
+            }
+            if self.side {
+                self.draw_side(dc, h);
+            }
+            self.draw_scrollbar(dc);
+            if self.find.is_some() {
+                self.draw_find(dc, w);
+            }
+            if let Some(i) = self.tip.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
+                self.draw_tip(dc, i);
+            }
+            if let Some(m) = &self.menu {
+                m.draw(dc);
+            }
+            if self.palette.is_some() {
+                self.draw_palette(dc);
+            }
+            if self.quake {
+                // Línea de acento abajo: separa la terminal de lo que hay detrás.
+                fill(dc, &RECT { left: 0, top: h - 2, right: w, bottom: h }, rgb(LINK));
+            }
+            BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    /// Las filas de un panel de la pestaña activa (solo las que cambiaron, si no es `full`)
+    /// y su cursor. `focus`: es el panel activo (búsqueda, enlace bajo el ratón, cursor lleno).
+    fn paint_pane(&mut self, dc: isize, pi: usize, focus: bool, full: bool, w: i32) {
+        let pad = self.pad();
+        let sh = self.tabs[self.active].panes[pi].sh.clone();
+        let mut t = sh.term();
+        let added = std::mem::take(&mut t.sb_added);
+        let pane = &mut self.tabs[self.active].panes[pi];
+        if pane.scroll > 0 {
+            pane.scroll += added;
+        }
+        pane.scroll = pane.scroll.min(t.scrollback.len());
+        let (scroll, rect) = (pane.scroll, pane.rect);
+        let sel = pane.sel.map(Self::ordered);
+        let mut cache = std::mem::take(&mut pane.row_cache);
+        let org = (rect.left + pad, rect.top + pad);
+        let first = t.scrollback.len() - scroll;
+        // Marcas visibles: resultados de búsqueda y enlace bajo el ratón (del panel activo).
+        let (v0, v1) = (t.sb_base + first as u64, t.sb_base + (first + t.rows) as u64);
+        let mut marks: Vec<(u64, usize, usize, u8)> = Vec::new();
+        if focus {
             if let Some(f) = &self.find {
                 for (k, &(abs, a, b)) in f.hits.iter().enumerate() {
                     if abs >= v0 && abs < v1 {
@@ -2469,46 +3411,50 @@ impl App {
             if let Some((abs, a, b)) = self.hover {
                 marks.push((abs, a, b, MARK_LINK));
             }
-            let mut specials = Vec::new();
-            let vis_row = t.cy + scroll;
-            let show_cursor = t.cursor_visible && vis_row < t.rows && self.find.is_none();
-            self.row_cache.resize(t.rows, 0);
-            for r in 0..t.rows {
-                let Some(row) = t.line(first + r) else { continue };
-                let abs = t.sb_base + (first + r) as u64;
-                let row_marks: Vec<(usize, usize, u8)> = marks.iter().filter(|m| m.0 == abs).map(|m| (m.1, m.2, m.3)).collect();
-                let cursor = (show_cursor && r == vis_row).then_some((t.cx, self.focused));
-                let hash = row_hash(row, sel.filter(|(a, b)| a.0 <= abs && abs <= b.0), &row_marks, cursor);
-                if !full && self.row_cache[r] == hash {
-                    continue;
-                }
-                self.row_cache[r] = hash;
-                if !full {
-                    let y = self.top() + r as i32 * self.fonts.ch;
-                    fill(dc, &RECT { left: 0, top: y, right: w, bottom: y + self.fonts.ch }, rgb(BG));
-                }
-                specials.clear();
-                self.draw_row(dc, row, r, abs, sel, t.cols, &row_marks, &mut specials);
-                // Logos y separadores encima del texto (un logo invade la celda siguiente).
-                self.gfx.draw(dc, &specials, self.fonts.cw, self.fonts.ch);
+        }
+        let lit = self.focused && focus; // cursor lleno: la ventana y el panel tienen el foco
+        let mut specials = Vec::new();
+        let vis_row = t.cy + scroll;
+        let show_cursor = t.cursor_visible && vis_row < t.rows && !(focus && self.find.is_some());
+        cache.resize(t.rows, 0);
+        let right = rect.right.min(w);
+        for (r, slot) in cache.iter_mut().enumerate() {
+            let Some(row) = t.line(first + r) else { continue };
+            let abs = t.sb_base + (first + r) as u64;
+            let row_marks: Vec<(usize, usize, u8)> = marks.iter().filter(|m| m.0 == abs).map(|m| (m.1, m.2, m.3)).collect();
+            let cursor = (show_cursor && r == vis_row).then_some((t.cx, lit));
+            let hash = row_hash(row, sel.filter(|(a, b)| a.0 <= abs && abs <= b.0), &row_marks, cursor);
+            if !full && *slot == hash {
+                continue;
             }
-            // Cursor: bloque relleno con foco, contorno sin foco.
-            if show_cursor {
-                let (p, cw, ch) = (self.pad(), self.fonts.cw, self.fonts.ch);
-                let cell = t.grid[t.cy][t.cx];
-                let wide_c = if cell.wide == 1 { 2 } else { 1 };
-                let x = p + t.cx as i32 * cw;
-                let y = self.top() + vis_row as i32 * ch;
-                let r = RECT { left: x, top: y, right: x + cw * wide_c, bottom: y + ch };
-                // Forma pedida por el programa (DECSCUSR): 3-4 subrayado, 5-6 barra.
-                let thin = match t.cursor_style {
-                    3 | 4 => Some(RECT { top: y + ch - 2.max(ch / 8), ..r }),
-                    5 | 6 => Some(RECT { right: x + 2.max(cw / 6), ..r }),
-                    _ => None,
-                };
-                if let (Some(thin), true) = (thin, self.focused) {
+            *slot = hash;
+            if !full {
+                let y = org.1 + r as i32 * self.fonts.ch;
+                fill(dc, &RECT { left: rect.left, top: y, right, bottom: y + self.fonts.ch }, rgb(BG));
+            }
+            specials.clear();
+            self.draw_row(dc, org, row, r, abs, sel, t.cols, &row_marks, &mut specials);
+            // Logos y separadores encima del texto (un logo invade la celda siguiente).
+            self.gfx.draw(dc, &specials, self.fonts.cw, self.fonts.ch);
+        }
+        // Cursor: bloque relleno con foco, contorno sin foco.
+        if show_cursor {
+            let (cw, ch) = (self.fonts.cw, self.fonts.ch);
+            let cell = t.grid[t.cy][t.cx];
+            let wide_c = if cell.wide == 1 { 2 } else { 1 };
+            let x = org.0 + t.cx as i32 * cw;
+            let y = org.1 + vis_row as i32 * ch;
+            let r = RECT { left: x, top: y, right: x + cw * wide_c, bottom: y + ch };
+            // Forma pedida por el programa (DECSCUSR): 3-4 subrayado, 5-6 barra.
+            let thin = match t.cursor_style {
+                3 | 4 => Some(RECT { top: y + ch - 2.max(ch / 8), ..r }),
+                5 | 6 => Some(RECT { right: x + 2.max(cw / 6), ..r }),
+                _ => None,
+            };
+            unsafe {
+                if let (Some(thin), true) = (thin, lit) {
                     fill(dc, &thin, rgb(CURSOR));
-                } else if self.focused {
+                } else if lit {
                     let mut u = [0u16; 2];
                     let units = cell.ch.encode_utf16(&mut u);
                     let dx = [cw * wide_c, 0];
@@ -2522,23 +3468,494 @@ impl App {
                     DeleteObject(b);
                 }
             }
-            drop(t);
-            if self.find.is_some() {
-                self.draw_find(dc, w);
-            }
-            if let Some(i) = self.tip.and_then(|id| self.tabs.iter().position(|t| t.sh.id == id)) {
-                self.draw_tip(dc, i);
-            }
-            if let Some(m) = &self.menu {
-                m.draw(dc);
-            }
-            if self.quake {
-                // Línea de acento abajo: separa la terminal de lo que hay detrás.
-                fill(dc, &RECT { left: 0, top: h - 2, right: w, bottom: h }, rgb(LINK));
-            }
-            BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
-            EndPaint(self.hwnd, &ps);
         }
+        drop(t);
+        self.tabs[self.active].panes[pi].row_cache = cache;
+    }
+
+    // ------------------------------------------------------------ lista de agentes (Ctrl+Mayús+B)
+
+    fn toggle_side(&mut self) {
+        self.side = !self.side;
+        self.side_hover = None;
+        opts::set("LUCQA_AGENT_LIST", if self.side { "1" } else { "" });
+        self.on_size();
+    }
+
+    /// Las filas de la lista: los paneles con agente, por grupos (te necesitan, terminaron
+    /// sin que los vieras, trabajando, parados), cada grupo con su título.
+    fn side_rows(&self) -> Vec<SideRow> {
+        let s = |v: i32| self.s(v);
+        let mut list: Vec<(Seen, usize, usize)> = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            for (p, pane) in t.panes.iter().enumerate() {
+                if let Some(st) = pane.state() {
+                    list.push((st, i, p));
+                }
+            }
+        }
+        list.sort_by_key(|&(st, i, p)| (st, i, p));
+        let (mut rows, mut y, mut last) = (Vec::new(), self.bar_h() + s(48), None);
+        let w = self.side_w();
+        for (st, i, p) in list {
+            if last != Some(st) {
+                rows.push(SideRow { rect: RECT { left: s(10), top: y, right: w - s(10), bottom: y + s(28) }, pane: None, state: st, title: String::new(), sub: String::new(), num: 0 });
+                y += s(28);
+                last = Some(st);
+            }
+            let (tab, pane) = (&self.tabs[i], &self.tabs[i].panes[p]);
+            let mut title = tab.name.clone().unwrap_or_else(|| strip_status(tab_label(&pane.title)).to_string());
+            if tab.panes.len() > 1 {
+                title = format!("{title} · panel {}", p + 1);
+            }
+            let sub = format!("{} · {} · {}", st.word(), pane.app(), agents::ago(pane.since));
+            rows.push(SideRow { rect: RECT { left: s(10), top: y, right: w - s(10), bottom: y + s(48) }, pane: Some((tab.id, pane.sh.id)), state: st, title, sub, num: i + 1 });
+            y += s(50);
+        }
+        // Cuántos hay en cada grupo, en su título.
+        for k in 0..rows.len() {
+            if rows[k].pane.is_none() {
+                let st = rows[k].state;
+                let n = rows.iter().filter(|r| r.pane.is_some() && r.state == st).count();
+                rows[k].title = format!("{} · {n}", st.group());
+            }
+        }
+        rows
+    }
+
+    /// La fila de la lista bajo un punto: (pestaña, shell).
+    fn side_hit(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+        if !self.side || x >= self.side_w() || y < self.bar_h() {
+            return None;
+        }
+        self.side_rows().into_iter().find(|r| r.pane.is_some() && x >= r.rect.left && x < r.rect.right && y >= r.rect.top && y < r.rect.bottom).and_then(|r| r.pane)
+    }
+
+    fn side_click(&mut self, x: i32, y: i32) {
+        let Some((tab, sh)) = self.side_hit(x, y) else { return };
+        if let Some(i) = self.tabs.iter().position(|t| t.id == tab) {
+            if let Some(p) = self.tabs[i].pane_index(sh) {
+                self.go_pane(i, p);
+            }
+        }
+    }
+
+    /// La lista de agentes, a la izquierda: un grupo por estado y una fila por agente.
+    fn draw_side(&self, dc: isize, h: i32) {
+        let s = |v: i32| self.s(v);
+        let w = self.side_w();
+        let top = self.bar_h();
+        fill(dc, &RECT { left: 0, top, right: w, bottom: h }, rgb(BAR_BG));
+        fill(dc, &RECT { left: w - 1, top, right: w, bottom: h }, rgb(TAB_BG));
+        let rows = self.side_rows();
+        let agents_n = rows.iter().filter(|r| r.pane.is_some()).count();
+        let text = |r: RECT, t: &str, font: isize, color: u32, fmt: u32| unsafe {
+            let u = wide_n(t);
+            let mut rr = r;
+            SelectObject(dc, font);
+            SetTextColor(dc, rgb(color));
+            DrawTextW(dc, u.as_ptr(), u.len() as i32 - 1, &mut rr, fmt | DT_NOPREFIX);
+        };
+        unsafe { SetBkMode(dc, 1) };
+        let line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+        text(RECT { left: s(20), top: top + s(12), right: w - s(12), bottom: top + s(36) }, "Agentes", self.fonts.ui_b, FG, line);
+        let count = match agents_n {
+            0 => String::new(),
+            1 => "1 agente".into(),
+            n => format!("{n} agentes"),
+        };
+        text(RECT { left: s(20), top: top + s(12), right: w - s(16), bottom: top + s(36) }, &count, self.fonts.ui, TAB_DIM, line | DT_RIGHT);
+        if agents_n == 0 {
+            let msg = "Aquí salen los agentes (Claude Code, Codex, OpenCode…) de todas las pestañas: los que te necesitan, primero.";
+            text(RECT { left: s(20), top: top + s(48), right: w - s(16), bottom: top + s(160) }, msg, self.fonts.ui, TAB_DIM, DT_WORDBREAK);
+        }
+        let here = (self.tabs[self.active].id, self.tab().sh.id);
+        for r in &rows {
+            if r.rect.bottom > h - s(76) {
+                break; // no caben más (quedan las ayudas de abajo)
+            }
+            match r.pane {
+                None => text(RECT { left: r.rect.left + s(10), top: r.rect.top + s(8), ..r.rect }, &r.title, self.fonts.ui_s, TAB_DIM, line),
+                Some(pane) => {
+                    if pane == here || self.side_hover == Some(pane) {
+                        round_fill(dc, &r.rect, s(6), rgb(if pane == here { TAB_HOVER } else { TAB_BG }));
+                    }
+                    let ic = s(14);
+                    let (ix, iy) = (r.rect.left + s(10), (r.rect.top + r.rect.bottom - ic) / 2);
+                    state_icon(dc, r.state, ix, iy, ic, if pane == here { TAB_HOVER } else { BAR_BG });
+                    let tl = ix + ic + s(10);
+                    let mid = (r.rect.top + r.rect.bottom) / 2;
+                    text(RECT { left: tl, top: r.rect.top + s(4), right: r.rect.right - s(28), bottom: mid }, &r.title, self.fonts.ui_b, FG, line);
+                    // «te necesita» en su color; lo demás atenuado
+                    let word = r.state.word();
+                    let rest = r.sub.strip_prefix(word).unwrap_or(&r.sub);
+                    let u = wide_n(word);
+                    let mut sz = SIZE::default();
+                    unsafe {
+                        SelectObject(dc, self.fonts.ui);
+                        GetTextExtentPoint32W(dc, u.as_ptr(), u.len() as i32 - 1, &mut sz);
+                    }
+                    let sub = RECT { left: tl, top: mid, right: r.rect.right - s(10), bottom: r.rect.bottom - s(4) };
+                    text(sub, word, self.fonts.ui, r.state.color(), line);
+                    text(RECT { left: tl + sz.cx, ..sub }, rest, self.fonts.ui, TAB_DIM, line);
+                    text(RECT { left: r.rect.right - s(28), top: r.rect.top, right: r.rect.right - s(10), bottom: mid + s(4) }, &r.num.to_string(), self.fonts.ui_s, TAB_DIM, line | DT_RIGHT);
+                }
+            }
+        }
+        // Abajo, los atajos.
+        fill(dc, &RECT { left: s(20), top: h - s(68), right: w - s(20), bottom: h - s(67) }, rgb(TAB_BG));
+        for (k, (keys, what)) in [("Ctrl+Mayús+A", "siguiente que te necesita"), ("Ctrl+Mayús+B", "ocultar la lista")].iter().enumerate() {
+            let y = h - s(60) + k as i32 * s(26);
+            let u = wide_n(keys);
+            let mut sz = SIZE::default();
+            unsafe {
+                SelectObject(dc, self.fonts.ui_s);
+                GetTextExtentPoint32W(dc, u.as_ptr(), u.len() as i32 - 1, &mut sz);
+            }
+            let kr = RECT { left: s(20), top: y, right: s(20) + sz.cx + s(12), bottom: y + s(20) };
+            round_fill(dc, &kr, s(4), rgb(TAB_BG));
+            text(kr, keys, self.fonts.ui_s, FG, line | DT_CENTER);
+            text(RECT { left: kr.right + s(8), top: y, right: w - s(12), bottom: y + s(20) }, what, self.fonts.ui_s, TAB_DIM, line);
+        }
+        unsafe { SetBkMode(dc, 2) };
+    }
+
+    // ------------------------------------------------------------ paleta de órdenes (Ctrl+Mayús+P)
+
+    fn toggle_palette(&mut self) {
+        if self.palette.take().is_some() {
+            self.invalidate();
+            return;
+        }
+        self.menu = None;
+        self.end_rename(true);
+        self.find = None;
+        let cmd = |group, icon, text: &str, keys, id| PItem { group, icon, color: FG, text: text.into(), keys, act: PAct::Cmd(id) };
+        let mut items = vec![
+            cmd("AGENTES", '\u{EA8F}', "Ir al agente que te necesita", "Ctrl+Mayús+A", 16),
+            cmd("AGENTES", '\u{E8FD}', if self.side { "Ocultar la lista de agentes" } else { "Mostrar la lista de agentes" }, "Ctrl+Mayús+B", 17),
+        ];
+        // Las pestañas y sus paneles: ir a ellos escribiendo su nombre.
+        for (i, t) in self.tabs.iter().enumerate() {
+            for (p, pane) in t.panes.iter().enumerate() {
+                let mut name = t.name.clone().unwrap_or_else(|| strip_status(tab_label(&pane.title)).to_string());
+                if t.panes.len() > 1 {
+                    name = format!("{name} · panel {}", p + 1);
+                }
+                let (icon, color, text) = match pane.state() {
+                    Some(st) => (if st == Seen::Finished { '\u{E73E}' } else { '\u{E91F}' }, st.color(), format!("{name} · {} {}", pane.app(), st.word())),
+                    None => ('\u{E756}', TAB_DIM, name),
+                };
+                let _ = i;
+                items.push(PItem { group: "PESTAÑAS", icon, color, text, keys: "", act: PAct::Pane(t.id, pane.sh.id) });
+            }
+        }
+        items.extend([
+            cmd("PESTAÑAS", '\u{E710}', "Nueva pestaña", "Ctrl+Mayús+T", 1),
+            cmd("PESTAÑAS", '\u{E8AC}', "Cambiar nombre de la pestaña", "Doble clic", 13),
+            cmd("PESTAÑAS", '\u{E711}', "Cerrar pestaña", "", 2),
+            cmd("PANELES", '\u{E745}', "Dividir a la derecha", "Alt+Mayús++", 18),
+            cmd("PANELES", '\u{E74B}', "Dividir abajo", "Alt+Mayús+-", 19),
+            cmd("PANELES", '\u{E711}', "Cerrar panel", "Ctrl+Mayús+W", 20),
+            cmd("TEXTO", '\u{E721}', "Buscar", "Ctrl+Mayús+F", 3),
+            cmd("TEXTO", '\u{E8C8}', "Copiar", "Ctrl+Mayús+C", 4),
+            cmd("TEXTO", '\u{E77F}', "Pegar", "Ctrl+V", 5),
+            cmd("TEXTO", '\u{E8A3}', "Letra más grande", "Ctrl++", 6),
+            cmd("TEXTO", '\u{E71F}', "Letra más pequeña", "Ctrl+-", 7),
+            cmd("TEXTO", '\u{E8D2}', "Tamaño normal", "Ctrl+0", 8),
+            cmd("VENTANA", '\u{E713}', "Opciones", "Ctrl+,", 21),
+            cmd("VENTANA", '\u{E70F}', "Editar ~/.ssh/config", "", 11),
+        ]);
+        let mut p = Palette { query: String::new(), items, shown: Vec::new(), at: 0, top: 0, high: 0 };
+        Self::filter_palette(&mut p);
+        self.palette = Some(p);
+        self.invalidate();
+    }
+
+    /// Las órdenes que encajan con lo escrito (sin mayúsculas ni tildes; todas las palabras).
+    fn filter_palette(p: &mut Palette) {
+        p.shown = (0..p.items.len()).filter(|&i| crate::layout::matches(&p.query, &format!("{} {}", p.items[i].text, p.items[i].group))).collect();
+        p.at = 0;
+        p.top = 0;
+    }
+
+    /// Dónde va cada cosa de la paleta, con la lista desplazada para que se vea la elegida.
+    fn palette_geo(&self) -> Option<PalGeo> {
+        let p = self.palette.as_ref()?;
+        let s = |v: i32| self.s(v);
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = s(620).min(rc.right - s(24));
+        let left = (rc.right - w) / 2;
+        let top = self.bar_h() + s(16);
+        let (row_h, head_h) = (s(34), s(26));
+        let input = RECT { left: left + s(8), top: top + s(8), right: left + w - s(8), bottom: top + s(52) };
+        let max_list = (rc.bottom - input.bottom - s(70)).clamp(row_h, s(440));
+        // Filas, con un título cada vez que cambia el grupo.
+        let mut all: Vec<Option<usize>> = Vec::new();
+        let mut last = "";
+        for (k, &i) in p.shown.iter().enumerate() {
+            if p.items[i].group != last {
+                all.push(None);
+                last = p.items[i].group;
+            }
+            all.push(Some(k));
+        }
+        let height = |r: &Option<usize>| if r.is_some() { row_h } else { head_h };
+        // Desde `top` (que se mueve con la elegida) hasta llenar el sitio.
+        let start = p.top.min(all.len().saturating_sub(1));
+        let list_top = input.bottom + s(6);
+        let mut y = list_top;
+        let mut rows = Vec::new();
+        for r in all.iter().skip(start) {
+            if y + height(r) > list_top + max_list {
+                break;
+            }
+            let rr = RECT { left: left + s(8), top: y, right: left + w - s(8), bottom: y + height(r) };
+            rows.push((rr, *r));
+            y += height(r);
+        }
+        let list_bottom = if p.shown.is_empty() { list_top + s(44) } else { y };
+        let list = RECT { left: left + s(8), top: list_top, right: left + w - s(8), bottom: list_bottom };
+        let frame = RECT { left, top, right: left + w, bottom: list_bottom + s(40) };
+        Some(PalGeo { frame, input, list, row_h, head_h, rows })
+    }
+
+    /// Mueve `top` para que la elegida quede a la vista.
+    fn palette_scroll(&mut self) {
+        let Some(g) = self.palette_geo() else { return };
+        let Some(p) = &mut self.palette else { return };
+        // fila (en la lista con títulos) de la elegida
+        let mut idx = 0;
+        let mut last = "";
+        let mut target = 0;
+        for (k, &i) in p.shown.iter().enumerate() {
+            if p.items[i].group != last {
+                idx += 1;
+                last = p.items[i].group;
+            }
+            if k == p.at {
+                target = idx;
+                break;
+            }
+            idx += 1;
+        }
+        let visible = g.rows.len().max(1);
+        if target < p.top + 1 {
+            p.top = target.saturating_sub(1); // con su título de grupo, si lo tiene encima
+        } else if target >= p.top + visible {
+            p.top = target + 1 - visible;
+        }
+    }
+
+    /// Teclas con la paleta abierta (lo que se escribe llega después, por WM_CHAR).
+    fn palette_key(&mut self, vk: usize, ctrl: bool, shift: bool) {
+        if matches!(vk, VK_ESCAPE | VK_RETURN | VK_TAB) {
+            self.eat_char();
+        }
+        let Some(p) = &mut self.palette else { return };
+        let n = p.shown.len();
+        match vk {
+            VK_ESCAPE => self.palette = None,
+            VK_UP if n > 0 => p.at = (p.at + n - 1) % n,
+            VK_DOWN if n > 0 => p.at = (p.at + 1) % n,
+            VK_PRIOR => p.at = p.at.saturating_sub(8),
+            VK_NEXT if n > 0 => p.at = (p.at + 8).min(n - 1),
+            VK_HOME if ctrl => p.at = 0,
+            VK_END if ctrl && n > 0 => p.at = n - 1,
+            VK_TAB if n > 0 => p.at = if shift { (p.at + n - 1) % n } else { (p.at + 1) % n },
+            VK_RETURN => {
+                let act = p.shown.get(p.at).map(|&i| p.items[i].act);
+                self.palette = None;
+                if let Some(a) = act {
+                    self.palette_run(a);
+                }
+            }
+            _ => return,
+        }
+        self.palette_scroll();
+        self.invalidate();
+    }
+
+    /// Lo escrito en la paleta (WM_CHAR).
+    fn palette_char(&mut self, u: u16) {
+        let Some(p) = &mut self.palette else { return };
+        match u {
+            0x08 => {
+                p.query.pop();
+            }
+            0x7F => {
+                // Ctrl+Retroceso: la última palabra
+                let keep = p.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                p.query.truncate(keep);
+            }
+            0xD800..=0xDBFF => {
+                p.high = u;
+                return;
+            }
+            0xDC00..=0xDFFF => p.query.push_str(&String::from_utf16_lossy(&[p.high, u])),
+            0x20.. => {
+                if let Some(c) = char::from_u32(u as u32) {
+                    p.query.push(c);
+                }
+            }
+            _ => return,
+        }
+        Self::filter_palette(p);
+        self.invalidate();
+    }
+
+    fn palette_run(&mut self, act: PAct) {
+        match act {
+            PAct::Cmd(21) => self.toggle_opts(),
+            PAct::Cmd(id) => self.menu_command(id, self.active),
+            PAct::Pane(tab, sh) => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == tab) {
+                    if let Some(p) = self.tabs[i].pane_index(sh) {
+                        self.go_pane(i, p);
+                    }
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Ratón con la paleta abierta: todo es suyo (un clic fuera la cierra).
+    fn palette_mouse(&mut self, m: u32, w: usize, l: isize) -> Option<isize> {
+        let g = self.palette_geo()?;
+        let (x, y) = xy(l);
+        let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        let row = g.rows.iter().find(|(r, k)| k.is_some() && inside(r)).and_then(|x| x.1);
+        match m {
+            WM_MOUSEMOVE => {
+                if let (Some(k), Some(p)) = (row, &mut self.palette) {
+                    if p.at != k {
+                        p.at = k;
+                        self.invalidate();
+                    }
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if let Some(k) = row {
+                    let act = self.palette.as_ref().and_then(|p| p.shown.get(k).map(|&i| p.items[i].act));
+                    self.palette = None;
+                    if let Some(a) = act {
+                        self.palette_run(a);
+                    }
+                } else if !inside(&g.frame) {
+                    self.palette = None;
+                }
+                self.invalidate();
+            }
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN if !inside(&g.frame) => {
+                self.palette = None;
+                self.invalidate();
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
+                let visible = g.rows.len();
+                if let Some(p) = &mut self.palette {
+                    // filas con sus títulos de grupo: no se baja más allá de la última
+                    let groups = p.shown.iter().map(|&i| p.items[i].group).collect::<std::collections::BTreeSet<_>>().len();
+                    let max = (p.shown.len() + groups).saturating_sub(visible);
+                    p.top = if delta > 0 { p.top.saturating_sub(3) } else { (p.top + 3).min(max) };
+                }
+                self.invalidate();
+            }
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => {
+                self.palette = None;
+                self.invalidate();
+                return None;
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {}
+            _ => return None,
+        }
+        Some(0)
+    }
+
+    fn draw_palette(&self, dc: isize) {
+        let (Some(p), Some(g)) = (&self.palette, self.palette_geo()) else { return };
+        let s = |v: i32| self.s(v);
+        let f = g.frame;
+        round_fill(dc, &RECT { left: f.left + s(2), top: f.top + s(4), right: f.right + s(3), bottom: f.bottom + s(6) }, s(12), rgb(BAR_BG));
+        round_fill(dc, &RECT { left: f.left - 1, top: f.top - 1, right: f.right + 1, bottom: f.bottom + 1 }, s(10), rgb(TAB_HOVER));
+        round_fill(dc, &f, s(8), rgb(TAB_BG));
+        let line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+        let text = |r: RECT, t: &str, font: isize, color: u32, fmt: u32| unsafe {
+            let u = wide_n(t);
+            let mut rr = r;
+            SelectObject(dc, font);
+            SetTextColor(dc, rgb(color));
+            DrawTextW(dc, u.as_ptr(), u.len() as i32 - 1, &mut rr, fmt);
+        };
+        unsafe { SetBkMode(dc, 1) };
+        // Lo escrito, con su cursor, y cuántas encajan.
+        let i = g.input;
+        self.glyph(dc, &RECT { left: i.left, top: i.top, right: i.left + s(32), bottom: i.bottom }, '\u{E721}', rgb(TAB_DIM), false);
+        let tl = i.left + s(36);
+        let count = match p.shown.len() {
+            1 => "1 orden".to_string(),
+            n => format!("{n} órdenes"),
+        };
+        text(RECT { right: i.right - s(8), ..i }, &count, self.fonts.ui_s, TAB_DIM, line | DT_RIGHT);
+        if p.query.is_empty() {
+            text(RECT { left: tl, right: i.right - s(90), ..i }, "Escribe una orden o el nombre de una pestaña…", self.fonts.ui_l, TAB_DIM, line);
+            fill(dc, &RECT { left: tl, top: i.top + s(14), right: tl + s(1).max(1), bottom: i.bottom - s(14) }, rgb(CURSOR));
+        } else {
+            let u = wide_n(&p.query);
+            let mut sz = SIZE::default();
+            unsafe {
+                SelectObject(dc, self.fonts.ui_l);
+                GetTextExtentPoint32W(dc, u.as_ptr(), u.len() as i32 - 1, &mut sz);
+            }
+            text(RECT { left: tl, right: i.right - s(90), ..i }, &p.query, self.fonts.ui_l, FG, line);
+            let cx = (tl + sz.cx + s(1)).min(i.right - s(92));
+            fill(dc, &RECT { left: cx, top: i.top + s(14), right: cx + s(1).max(1), bottom: i.bottom - s(14) }, rgb(CURSOR));
+        }
+        fill(dc, &RECT { left: f.left + s(1), top: i.bottom, right: f.right - s(1), bottom: i.bottom + 1 }, rgb(TAB_HOVER));
+        if p.shown.is_empty() {
+            text(RECT { left: g.list.left + s(12), ..g.list }, &format!("No hay ninguna orden con «{}».", p.query), self.fonts.ui, TAB_DIM, line);
+        }
+        let mut last_group = "";
+        for (r, k) in &g.rows {
+            match k {
+                None => {
+                    // título del grupo de la fila siguiente
+                    let next = g.rows.iter().skip_while(|(rr, _)| rr.top <= r.top).find_map(|(_, k)| *k);
+                    let group = next.and_then(|k| p.shown.get(k)).map(|&i| p.items[i].group).unwrap_or(last_group);
+                    text(RECT { left: r.left + s(12), top: r.top + s(6), ..*r }, group, self.fonts.ui_s, TAB_DIM, line);
+                }
+                Some(k) => {
+                    let it = &p.items[p.shown[*k]];
+                    last_group = it.group;
+                    if *k == p.at {
+                        round_fill(dc, r, s(6), rgb(TAB_HOVER));
+                    }
+                    self.glyph(dc, &RECT { left: r.left + s(6), top: r.top, right: r.left + s(34), bottom: r.bottom }, it.icon, rgb(it.color), false);
+                    let mut kw = 0;
+                    if !it.keys.is_empty() {
+                        let u = wide_n(it.keys);
+                        let mut sz = SIZE::default();
+                        unsafe {
+                            SelectObject(dc, self.fonts.ui_s);
+                            GetTextExtentPoint32W(dc, u.as_ptr(), u.len() as i32 - 1, &mut sz);
+                        }
+                        kw = sz.cx + s(12);
+                        let mid = (r.top + r.bottom) / 2;
+                        let kr = RECT { left: r.right - s(8) - kw, top: mid - s(10), right: r.right - s(8), bottom: mid + s(10) };
+                        round_fill(dc, &kr, s(4), rgb(if *k == p.at { TAB_BG } else { BG }));
+                        text(kr, it.keys, self.fonts.ui_s, FG, line | DT_CENTER);
+                    }
+                    text(RECT { left: r.left + s(40), right: r.right - s(16) - kw, ..*r }, &it.text, self.fonts.ui, FG, line);
+                }
+            }
+        }
+        // Abajo, cómo se maneja.
+        let fb = RECT { left: f.left + s(20), top: f.bottom - s(34), right: f.right - s(16), bottom: f.bottom - s(6) };
+        fill(dc, &RECT { left: f.left + s(1), top: fb.top - s(4), right: f.right - s(1), bottom: fb.top - s(3) }, rgb(TAB_HOVER));
+        text(fb, "↑ ↓ elegir    Enter ejecutar    Esc cerrar", self.fonts.ui_s, TAB_DIM, line);
+        let _ = (g.row_h, g.head_h);
+        unsafe { SetBkMode(dc, 2) };
     }
 
     /// Texto en una línea con colores COLORREF, recortado a `clip`.
@@ -2676,7 +4093,8 @@ impl App {
         let s = format!(" buscar: {}▏  {status} ", f.query);
         let (cw, ch) = (self.fonts.cw, self.fonts.ch);
         let bw = (s.chars().count() as i32 + 1) * cw;
-        let x = (w - bw - self.pad()).max(0);
+        let r = self.tab().rect;
+        let x = (r.right.min(w) - bw - self.pad()).max(r.left);
         let y = self.top();
         let r = RECT { left: x, top: y, right: x + bw, bottom: y + ch + 6 };
         fill(dc, &r, rgb(TAB_BG));
@@ -2693,6 +4111,7 @@ impl App {
     fn draw_row(
         &self,
         dc: isize,
+        (p, oy): (i32, i32),
         row: &[Cell],
         r: usize,
         abs: u64,
@@ -2701,8 +4120,8 @@ impl App {
         marks: &[(usize, usize, u8)],
         specials: &mut Vec<gdip::Special>,
     ) {
-        let (p, cw, ch) = (self.pad(), self.fonts.cw, self.fonts.ch);
-        let y = self.top() + r as i32 * ch;
+        let (cw, ch) = (self.fonts.cw, self.fonts.ch);
+        let y = oy + r as i32 * ch;
         let n = row.len().min(cols);
         let is_sel = |x: usize| sel.is_some_and(|(a, b)| (abs, x) >= a && (abs, x) < b);
         let mark = |x: usize| marks.iter().rev().find(|m| x >= m.0 && x < m.1).map_or(0, |m| m.2);
@@ -2799,6 +4218,57 @@ pub fn round_fill(dc: isize, r: &RECT, radius: i32, color: u32) {
     }
 }
 
+/// El ícono de un estado, con forma propia para no depender solo del color: rombo con «!»
+/// (te necesita), círculo con visto (terminó), medio círculo (trabajando), aro (parado).
+/// `bg` es el fondo (para dibujar el «!» y el visto).
+fn state_icon(dc: isize, st: Seen, x: i32, y: i32, size: i32, bg: u32) {
+    let (c, bg) = (rgb(st.color()), rgb(bg));
+    let (cx, cy) = (x + size / 2, y + size / 2);
+    let pw = (size / 8).max(1);
+    unsafe {
+        let pen_of = |color: u32, w: i32| CreatePen(0, w, color);
+        match st {
+            Seen::Needs => {
+                let pts = [POINT { x: cx, y }, POINT { x: x + size, y: cy }, POINT { x: cx, y: y + size }, POINT { x, y: cy }];
+                let b = CreateSolidBrush(c);
+                let (ob, op) = (SelectObject(dc, b), SelectObject(dc, GetStockObject(8)));
+                Polygon(dc, pts.as_ptr(), 4);
+                SelectObject(dc, op);
+                SelectObject(dc, ob);
+                DeleteObject(b);
+                fill(dc, &RECT { left: cx - pw / 2 - 1, top: y + size * 3 / 10, right: cx - pw / 2 + pw.max(2), bottom: y + size * 6 / 10 }, bg);
+                fill(dc, &RECT { left: cx - pw / 2 - 1, top: y + size * 7 / 10, right: cx - pw / 2 + pw.max(2), bottom: y + size * 7 / 10 + pw.max(2) }, bg);
+            }
+            Seen::Finished => {
+                dot_at(dc, x, y, x + size, y + size, c);
+                let pts = [POINT { x: x + size * 3 / 10, y: y + size / 2 }, POINT { x: x + size * 9 / 20, y: y + size * 13 / 20 }, POINT { x: x + size * 3 / 4, y: y + size * 7 / 20 }];
+                let p = pen_of(bg, pw.max(2));
+                let op = SelectObject(dc, p);
+                Polyline(dc, pts.as_ptr(), 3);
+                SelectObject(dc, op);
+                DeleteObject(p);
+            }
+            Seen::Working | Seen::Idle => {
+                let inset = pw / 2;
+                let p = pen_of(c, pw.max(1));
+                let (op, ob) = (SelectObject(dc, p), SelectObject(dc, GetStockObject(5))); // NULL_BRUSH
+                Ellipse(dc, x + inset, y + inset, x + size - inset, y + size - inset);
+                SelectObject(dc, ob);
+                if st == Seen::Working {
+                    // la mitad derecha rellena
+                    let b = CreateSolidBrush(c);
+                    let ob = SelectObject(dc, b);
+                    Pie(dc, x + inset, y + inset, x + size - inset, y + size - inset, cx, y + size, cx, y);
+                    SelectObject(dc, ob);
+                    DeleteObject(b);
+                }
+                SelectObject(dc, op);
+                DeleteObject(p);
+            }
+        }
+    }
+}
+
 /// Círculo relleno, sin borde.
 fn dot_at(dc: isize, l: i32, t: i32, r: i32, b: i32, color: u32) {
     unsafe {
@@ -2823,14 +4293,20 @@ pub fn wide_n(s: &str) -> Vec<u16> {
 /// El puntito del ícono de una pestaña: error (rojo); si hay un agente, trabajando (azul),
 /// te necesita (ámbar) o terminó sin que lo vieras (verde); si no, el progreso de la orden.
 fn agent_dot(t: &Tab) -> Option<u32> {
+    // Con varios paneles, el más urgente.
+    t.panes.iter().filter_map(pane_dot).min_by_key(|d| d.0).map(|d| d.1)
+}
+
+/// (urgencia, color) del punto de un panel.
+fn pane_dot(t: &Pane) -> Option<(u8, u32)> {
     use agents::Agent;
     match (t.agent, t.progress.0) {
-        (_, 2) => Some(ANSI[1]),
-        (Agent::Working, _) => Some(ANSI[4]),
-        (Agent::Waiting, _) => Some(ANSI[3]),
-        (Agent::Done, _) => t.unseen.then_some(ANSI[2]),
-        (Agent::No, 1 | 4) => Some(ANSI[4]),
-        (Agent::No, 3) if t.busy_shown() => Some(ANSI[3]),
+        (_, 2) => Some((0, ANSI[1])),
+        (Agent::Waiting, _) => Some((1, ANSI[3])),
+        (Agent::Done, _) => t.unseen.then_some((2, ANSI[2])),
+        (Agent::Working, _) => Some((3, ANSI[4])),
+        (Agent::No, 1 | 4) => Some((4, ANSI[4])),
+        (Agent::No, 3) if t.busy_shown() => Some((5, ANSI[3])),
         _ => None,
     }
 }
@@ -3115,8 +4591,7 @@ pub fn main() {
             quake,
             slide: None,
             mouse_btn: None,
-            row_cache: Vec::new(),
-            frame_key: (0, 0, 0, 0, 0, 0),
+            frame_key: 0,
             eco: false,
             bar_hover: None,
             bar_press: None,
@@ -3128,6 +4603,17 @@ pub fn main() {
             tip: None,
             ssh_hosts: Vec::new(),
             session_sig: String::new(),
+            sync_wait: false,
+            wheel: 0,
+            sb_until: None,
+            sb_drag: None,
+            sb_hover: false,
+            sel_at: 0,
+            autoscroll: false,
+            side: env::var("LUCQA_AGENT_LIST").is_ok_and(|v| v.trim() == "1"),
+            side_hover: None,
+            palette: None,
+            sep_drag: None,
         };
         // Sin una orden en la línea de comandos, las pestañas de la última vez.
         let restored = !quake && args.is_empty() && app.restore_session();
@@ -3162,11 +4648,18 @@ pub fn main() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
             TranslateMessage(&msg);
+            let t0 = Instant::now();
             DispatchMessageW(&msg);
+            // La ventana ocupada (sin atender teclas ni pintar) más de un segundo: se anota.
+            // Mover o redimensionar la ventana (bucles de Windows) no cuenta.
+            let d = t0.elapsed();
+            if d >= Duration::from_secs(1) && !matches!(msg.message, WM_NCLBUTTONDOWN | WM_SYSCOMMAND | WM_NCRBUTTONDOWN) {
+                crate::trace::slow!("la ventana estuvo ocupada {:.1} s atendiendo el mensaje 0x{:04X} (las teclas esperaban)", d.as_secs_f64(), msg.message);
+            }
         }
         if let Some(app) = APP.with(|a| a.borrow_mut().take()) {
-            for t in &app.tabs {
-                t.sh.pty.kill();
+            for p in app.tabs.iter().flat_map(|t| &t.panes) {
+                p.sh.pty.kill();
             }
         }
     }
@@ -3200,7 +4693,7 @@ fn test_mode(args: &[String]) {
             return;
         }
     };
-    let sh = Arc::new(Shared { id: 0, term: Mutex::new(Term::new(80, 24)), pty, dirty: AtomicBool::new(false) });
+    let sh = Arc::new(Shared { id: 0, term: Mutex::new(Term::new(80, 24)), pty, dirty: AtomicBool::new(false), key_at: AtomicU64::new(0) });
     spawn_reader(sh.clone(), 0);
     thread::sleep(Duration::from_millis(1200));
     let mut events = Vec::new();
@@ -3214,6 +4707,9 @@ fn test_mode(args: &[String]) {
         if let Some(n) = t.notify.take() {
             events.push(format!("aviso={n}"));
         }
+        for r in std::mem::take(&mut t.reports) {
+            events.push(format!("7501={}:id={}:app={}:kind={}:msg={}", r.state, r.id, r.app, r.kind, r.msg));
+        }
     };
     for line in keys.lines() {
         if line.trim() == "<WAIT>" {
@@ -3224,7 +4720,7 @@ fn test_mode(args: &[String]) {
         // como pegado lo que llega todo junto). <P> es un salto de línea dentro de un pegado
         // y <PASTE> manda la línea entera de golpe.
         if let Some(p) = line.strip_prefix("<PASTE>") {
-            sh.pty.write(p.replace("<P>", "\r").as_bytes());
+            sh.pty.write(p.replace("<P>", "\n").as_bytes());
             thread::sleep(Duration::from_millis(500));
             collect(&mut sh.term());
             continue;
@@ -3260,7 +4756,7 @@ fn test_mode(args: &[String]) {
             .replace("<CTRL-A>", "\x01")
             .replace("<CTRL-X>", "\x18")
             .replace("<CTRL-Z>", "\x1a")
-            .replace("<P>", "\r")
+            .replace("<P>", "\n")
             .replace("<TAB>", "\t")
             .replace("<ENTER>", "\r")
             .replace("<UP>", "\x1b[A")
@@ -3332,6 +4828,50 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert_eq!(&png[..4], b"\x89PNG");
         assert_eq!(quote_paths(&["C:\\a b\\x.png".into(), "C:\\y.png".into()]), "\"C:\\a b\\x.png\" C:\\y.png");
+    }
+
+    #[test]
+    fn panes_layout() {
+        let area = RECT { left: 100, top: 36, right: 1101, bottom: 836 };
+        let mut n = Node::Leaf(1);
+        assert!(n.split(1, 2, false)); // 1 | 2
+        assert!(n.split(2, 3, true)); // 2 encima de 3
+        assert!(!n.split(9, 10, true)); // no existe
+        let mut r = Vec::new();
+        n.rects(area, 1, &mut r);
+        let ids: Vec<usize> = r.iter().map(|x| x.0).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(r[0].1, RECT { left: 100, top: 36, right: 600, bottom: 836 });
+        assert_eq!(r[1].1.left, 601); // la raya de 1 px entre medias
+        assert_eq!((r[1].1.bottom, r[2].1.top), (436, 437));
+        let mut seps = Vec::new();
+        n.seps(area, 1, &mut Vec::new(), &mut seps);
+        assert_eq!(seps.len(), 2);
+        assert!(!seps[0].down && seps[1].down);
+        assert_eq!(seps[1].path, vec![true]);
+        if let Node::Split { at, .. } = n.at_path(&[true]) {
+            *at = 0.25;
+        }
+        let mut r = Vec::new();
+        n.rects(area, 1, &mut r);
+        assert_eq!(r[1].1.bottom, 236);
+        // La sesión: ida y vuelta, con posiciones en vez de ids.
+        let text = n.encode(&|id| id - 1);
+        assert_eq!(text, "(|0.500,0,(-0.250,1,2))");
+        let (mut back, count) = Node::decode(&text).unwrap();
+        assert_eq!(count, 3);
+        back.map(&|j| j + 1);
+        assert_eq!(back, n);
+        for bad in ["", "(|0.5,0,0)", "(|0.5,0,2)", "(x0.5,0,1)", "(|0.5,0,1", "(|1.5,0,1)", "(|0.5,0,1)x", "0,1"] {
+            assert!(Node::decode(bad).is_none(), "{bad}");
+        }
+        assert_eq!(Node::decode("0").map(|d| d.1), Some(1));
+        // Cerrar el 2: el 3 se queda con su trozo; cerrar el 1: el 3 con todo.
+        assert!(n.remove(2));
+        assert_eq!(n, Node::Split { down: false, at: 0.5, a: Box::new(Node::Leaf(1)), b: Box::new(Node::Leaf(3)) });
+        assert!(n.remove(1));
+        assert_eq!(n, Node::Leaf(3));
+        assert!(!n.remove(3)); // el último no se quita (se cierra la pestaña)
     }
 
     #[test]

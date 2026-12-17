@@ -6,8 +6,9 @@
 // se portan desde `app.rs` cuando esta base esté probada.
 
 use crate::glyphs::{icon_index, is_powerline};
+use crate::layout::{Node, Seen};
 use crate::pty::Pty;
-use crate::status::{ago, mb, status_of, strip_status, tab_label, Agent, Proc, Stats, IDLE_AFTER};
+use crate::status::{ago, mb, next_needing, status_of, strip_status, tab_label, Agent, Proc, Said, Stats, IDLE_AFTER};
 use crate::vt::{Color, Term, BOLD, DIM, INVERSE, ITALIC, UNDER};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -497,9 +498,10 @@ impl Fonts {
 
 type Pos = (u64, usize); // (línea absoluta, con las que ya salieron del historial; columna)
 
-/// Una pestaña: su shell y lo que se sabe de ella (como `Tab` en app.rs).
-struct Tab {
+/// Una terminal de una pestaña: su shell y lo que se sabe de ella (como `Pane` en app.rs).
+struct Pane {
     sh: Arc<Shared>,
+    frame: Rect,   // dónde está en la vista (lo pone `Ui::layout`)
     scroll: usize, // líneas subidas en el historial
     wheel: f64,    // desplazamiento acumulado del trackpad (en puntos)
     sel: Option<(Pos, Pos)>,
@@ -513,20 +515,21 @@ struct Tab {
     flips: u8,        // cambios seguidos del símbolo (uno solo no es una animación)
     since: Instant,   // desde cuándo está en su estado
     unseen: bool,     // terminó o pidió algo sin que se estuviera mirando
-    name: Option<String>, // nombre puesto a mano (manda sobre el título del programa)
     stats: Option<Stats>, // memoria y CPU de sus procesos (mientras se ve su ficha)
     tell: Option<(&'static str, String)>, // aviso pendiente: (qué pasó, texto)
     attention: bool, // sonó la campana sin agente (una orden larga terminó)
     left_check: Option<Instant>, // el agente salió: mirar luego si quedaron procesos vivos
+    said: Said, // lo que el programa dice de su estado (OSC 7501)
 }
 
 const BUSY_DELAY: Duration = Duration::from_millis(1500);
 
-impl Tab {
-    fn new(sh: Arc<Shared>) -> Tab {
+impl Pane {
+    fn new(sh: Arc<Shared>) -> Pane {
         let now = Instant::now();
-        Tab {
+        Pane {
             sh,
+            frame: Rect::default(),
             scroll: 0,
             wheel: 0.0,
             sel: None,
@@ -540,23 +543,22 @@ impl Tab {
             flips: 0,
             since: now,
             unseen: false,
-            name: None,
             stats: None,
             tell: None,
             attention: false,
             left_check: None,
+            said: Said::default(),
         }
     }
 
-    /// Lo que se ve en la pestaña. Con un nombre propio, el símbolo de estado que el programa
-    /// pone al principio del título (la ruedita de Claude Code…) se sigue viendo delante.
-    fn label(&self) -> String {
-        let auto = tab_label(&self.title);
-        match (&self.name, status_of(auto)) {
-            (Some(n), Some(g)) => format!("{g} {n}"),
-            (Some(n), None) => n.clone(),
-            (None, _) => auto.to_string(),
-        }
+    /// En qué grupo de la lista de agentes va (None: no hay agente).
+    fn state(&self) -> Option<Seen> {
+        Seen::of(self.agent, self.unseen)
+    }
+
+    /// Cómo se llama su agente (claude, codex…, o lo que diga por OSC 7501).
+    fn app(&self) -> String {
+        crate::layout::agent_app(self.said.app.as_deref(), &self.title)
     }
 
     /// La shell espera órdenes (no hay agente ni orden en marcha): lo demás que siga vivo
@@ -578,17 +580,36 @@ impl Tab {
     fn update(&mut self, looking: bool) -> bool {
         // Rearma el aviso del lector antes de leer: lo que escriba después avisará otra vez.
         self.sh.dirty.store(false, Ordering::Release);
-        let (title, cwd, progress, bell, notify) = {
+        let (title, cwd, progress, bell, notify, reports) = {
             let mut t = self.sh.term();
-            (t.title.take(), t.cwd.take(), t.progress.take(), std::mem::take(&mut t.bell), t.notify.take())
+            (t.title.take(), t.cwd.take(), t.progress.take(), std::mem::take(&mut t.bell), t.notify.take(), std::mem::take(&mut t.reports))
         };
         let mut changed = title.as_ref().is_some_and(|t| *t != self.title) || progress.is_some();
+        // Lo que el programa dice de sí mismo (OSC 7501) manda sobre lo que se adivina.
+        for r in &reports {
+            let Some(a) = self.said.apply(r) else { continue };
+            if a == Agent::Waiting && !looking {
+                self.tell = Some(("te necesita", self.said.waiting_text(r)));
+            }
+            if a != self.agent {
+                self.agent = a;
+                self.since = Instant::now();
+                self.unseen = matches!(a, Agent::Waiting | Agent::Done) && !looking;
+                changed = true;
+                if a == Agent::Done && self.unseen {
+                    self.tell = Some(("terminó", r.msg.clone()));
+                }
+            }
+        }
         if let Some(t) = title {
             // Título vacío (OSC 0 sin texto, como al salir de Claude Code) = el de siempre.
             self.title = if t.trim().is_empty() { "lucqa".into() } else { t };
-            // El símbolo de estado: si cambia una y otra vez, el agente está trabajando.
+            // El símbolo de estado: si cambia una y otra vez, el agente está trabajando
+            // (salvo que el programa ya diga en qué está).
             let g = status_of(tab_label(&self.title)).unwrap_or("").to_string();
-            if g.is_empty() {
+            if self.said.on {
+                self.flips = 0;
+            } else if g.is_empty() {
                 if self.agent != Agent::No {
                     self.agent = Agent::No; // el agente salió
                     self.unseen = false;
@@ -607,7 +628,7 @@ impl Tab {
             self.glyph = g;
         }
         // Campanita o notificación de un agente: pide algo.
-        if (bell || notify.is_some()) && (self.agent != Agent::No || !self.glyph.is_empty()) {
+        if (bell || notify.is_some()) && !self.said.on && (self.agent != Agent::No || !self.glyph.is_empty()) {
             self.agent = Agent::Waiting;
             self.since = Instant::now();
             self.unseen = !looking;
@@ -632,7 +653,7 @@ impl Tab {
 
     /// Cada medio segundo: el agente que trabajaba y dejó de animar su símbolo, terminó.
     fn tick(&mut self, looking: bool) -> bool {
-        if self.agent == Agent::Working && self.anim_at.elapsed() >= IDLE_AFTER {
+        if self.agent == Agent::Working && !self.said.on && self.anim_at.elapsed() >= IDLE_AFTER {
             self.agent = Agent::Done;
             self.since = Instant::now();
             self.flips = 0;
@@ -646,15 +667,15 @@ impl Tab {
         self.progress.0 == 3 && self.busy_since.elapsed() >= BUSY_DELAY && self.busy_since.elapsed() < BUSY_DELAY + Duration::from_millis(600)
     }
 
-    /// Color del punto de estado sobre el gatito (como `agent_dot` de app.rs).
-    fn dot(&self) -> Option<u32> {
+    /// (urgencia, color) del punto de estado sobre el gatito (como `pane_dot` de app.rs).
+    fn dot(&self) -> Option<(u8, u32)> {
         match (self.agent, self.progress.0) {
-            (_, 2) => Some(ANSI[1]),
-            (Agent::Working, _) => Some(ANSI[4]),
-            (Agent::Waiting, _) => Some(ANSI[3]),
-            (Agent::Done, _) => self.unseen.then_some(ANSI[2]),
-            (Agent::No, 1 | 4) => Some(ANSI[4]),
-            (Agent::No, 3) if self.busy_since.elapsed() >= BUSY_DELAY => Some(ANSI[3]),
+            (_, 2) => Some((0, ANSI[1])),
+            (Agent::Waiting, _) => Some((1, ANSI[3])),
+            (Agent::Done, _) => self.unseen.then_some((2, ANSI[2])),
+            (Agent::Working, _) => Some((3, ANSI[4])),
+            (Agent::No, 1 | 4) => Some((4, ANSI[4])),
+            (Agent::No, 3) if self.busy_since.elapsed() >= BUSY_DELAY => Some((5, ANSI[3])),
             _ => None,
         }
     }
@@ -675,6 +696,53 @@ impl Tab {
     }
 }
 
+/// Una pestaña: uno o varios paneles repartidos según `layout`. Lo que se le pregunta a la
+/// pestaña (su shell, su título, su agente…) es lo de su panel activo, por `Deref`; lo que
+/// vale para todos sus paneles se recorre en `panes`.
+struct Tab {
+    id: usize, // no cambia aunque se mueva o cambie el panel activo
+    panes: Vec<Pane>,
+    focus: usize,
+    layout: Node,
+    name: Option<String>, // nombre puesto a mano (manda sobre el título del programa)
+}
+
+impl std::ops::Deref for Tab {
+    type Target = Pane;
+    fn deref(&self) -> &Pane {
+        &self.panes[self.focus]
+    }
+}
+
+impl std::ops::DerefMut for Tab {
+    fn deref_mut(&mut self) -> &mut Pane {
+        &mut self.panes[self.focus]
+    }
+}
+
+impl Tab {
+    /// Lo que se ve en la pestaña. Con un nombre propio, el símbolo de estado que el programa
+    /// pone al principio del título (la ruedita de Claude Code…) se sigue viendo delante.
+    fn label(&self) -> String {
+        let auto = tab_label(&self.title);
+        match (&self.name, status_of(auto)) {
+            (Some(n), Some(g)) => format!("{g} {n}"),
+            (Some(n), None) => n.clone(),
+            (None, _) => auto.to_string(),
+        }
+    }
+
+    /// El panel con esa shell.
+    fn pane_index(&self, sh: usize) -> Option<usize> {
+        self.panes.iter().position(|p| p.sh.id == sh)
+    }
+
+    /// El punto de la pestaña: con varios paneles, el más urgente.
+    fn tab_dot(&self) -> Option<u32> {
+        self.panes.iter().filter_map(Pane::dot).min_by_key(|d| d.0).map(|d| d.1)
+    }
+}
+
 // ---------------------------------------------------------------- la ventana
 
 /// Alto de la barra de pestañas (es la barra de título: los botones de macOS van encima).
@@ -692,6 +760,13 @@ enum BarHit {
     Close(usize),
     New,
     Menu,
+}
+
+/// Los procesos de un panel y los que siguen vivos tras la última orden.
+fn leftovers_of(t: &Pane) -> (Stats, Vec<u32>) {
+    let st = tab_stats(t.sh.pty.pid as u32, None);
+    let left = if t.idle() { st.others(t.sh.pty.pid as u32).iter().map(|p| p.pid).collect() } else { Vec::new() };
+    (st, left)
 }
 
 /// Geometría de la barra (como `Bar` en app.rs).
@@ -750,11 +825,18 @@ struct Ui {
     zoom: f64, // pellizco acumulado en el trackpad
     tab0: f64, // donde empiezan las pestañas (a la derecha de los botones de la ventana)
     quake: bool,
-    pending: Option<usize>, // pestaña (id) que avisó: se va a ella al volver a la app
+    pending: Option<usize>, // panel (id de su shell) que avisó: se va a él al volver a la app
     badge: String,          // lo que dice ahora la insignia del Dock
     session_saved: bool,    // ya se guardó al salir: no se vuelve a tocar
     session_sig: String,    // huella de la última sesión guardada
     session_at: Instant,    // cuándo se miró por última vez
+    ui_bold: Id,            // la del sistema en negrita (lista de agentes)
+    ui_small: Id,           // la del sistema, pequeña
+    side: bool,             // lista de agentes a la izquierda (⌘⇧B)
+    side_hover: Option<(usize, usize)>, // fila de la lista bajo el ratón: (pestaña, shell)
+    palette: Option<paneles::Palette>, // paleta de órdenes abierta (⌘⇧P)
+    sep_drag: Option<(Vec<bool>, bool, Rect)>, // separador de paneles que se arrastra
+    sep_hover: bool,        // el puntero es el de redimensionar (sobre un separador)
 }
 
 /// Búsqueda en lo que salió (⌘F).
@@ -771,7 +853,7 @@ fn saved_pt() -> f64 {
 
 /// Pestaña a la que se le está cambiando el nombre (en la propia pestaña).
 struct Rename {
-    id: usize, // su shell (los índices cambian al cerrar pestañas)
+    id: usize, // la pestaña (los índices cambian al cerrar pestañas)
     text: String,
     all: bool, // todo el texto elegido: lo primero que se escriba lo sustituye
 }
@@ -897,8 +979,16 @@ impl Ui {
             add_item(sm, "Editar ~/.ssh/config", "lucqaEditSsh:", "", v, 0, None, true, false);
             msg![(); ssh, "setSubmenu:", sm; Id];
             release(sm);
-            add_item(m, "Cambiar nombre de la pestaña", "lucqaMenuRename:", "", v, self.tabs[self.active].sh.id as isize, None, true, false);
-            add_item(m, "Cerrar pestaña", "lucqaCloseTab:", "w", v, 0, None, true, false);
+            add_item(m, "Cambiar nombre de la pestaña", "lucqaMenuRename:", "", v, self.tabs[self.active].id as isize, None, true, false);
+            let one = self.tabs[self.active].panes.len() == 1;
+            add_item(m, if one { "Cerrar pestaña" } else { "Cerrar panel" }, "lucqaCloseTab:", "w", v, 0, None, true, false);
+            add_sep(m);
+            add_item(m, "Ir al agente que te necesita", "lucqaNextAgent:", "A", v, 0, None, true, false);
+            add_item(m, if self.side { "Ocultar la lista de agentes" } else { "Lista de agentes" }, "lucqaToggleSide:", "B", v, 0, None, true, false);
+            add_item(m, "Paleta de órdenes", "lucqaPalette:", "P", v, 0, None, true, false);
+            add_sep(m);
+            add_item(m, "Dividir a la derecha", "lucqaSplitRight:", "d", v, 0, None, true, false);
+            add_item(m, "Dividir abajo", "lucqaSplitDown:", "D", v, 0, None, true, false);
             add_sep(m);
             add_item(m, "Copiar", "copy:", "c", v, 0, None, true, false);
             add_item(m, "Pegar", "paste:", "v", v, 0, None, true, false);
@@ -919,11 +1009,23 @@ impl Ui {
         let t = self.tabs.get(self.active).map(|t| t.sh.term());
         let (cols, rows) = t.as_ref().map_or((100, 30), |t| (t.cols, t.rows));
         drop(t);
+        let Some(pane) = self.spawn_pane(argv, cwd, cols, rows) else { return false };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab { id, layout: Node::Leaf(pane.sh.id), panes: vec![pane], focus: 0, name: None });
+        self.hover = None; // los índices de la barra cambian
+        self.select(self.tabs.len() - 1);
+        true
+    }
+
+    /// Una terminal nueva de `cols` x `rows` en `cwd`, con su hilo lector. Su shell lleva el
+    /// id `self.next_id`.
+    fn spawn_pane(&mut self, argv: &[String], cwd: Option<&str>, cols: usize, rows: usize) -> Option<Pane> {
         let pty = match Pty::spawn(argv, cols as u16, rows as u16, cwd) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("lucqa-term: no se pudo iniciar «{}»: {e}", argv.join(" "));
-                return false;
+                return None;
             }
         };
         // El hilo lector guarda la vista: se retiene hasta que él termina (Shared::drop).
@@ -931,11 +1033,8 @@ impl Ui {
         let id = self.next_id;
         self.next_id += 1;
         let sh = Arc::new(Shared { id, term: Mutex::new(Term::new(cols, rows)), pty, dirty: AtomicBool::new(false), view: self.view as usize });
-        self.tabs.push(Tab::new(sh.clone()));
-        self.hover = None; // los índices de la barra cambian
-        spawn_reader(sh);
-        self.select(self.tabs.len() - 1);
-        true
+        spawn_reader(sh.clone());
+        Some(Pane::new(sh))
     }
 
     /// Cierra una pestaña y mata su shell; con la última se cierra la ventana (y la app).
@@ -946,7 +1045,17 @@ impl Ui {
         self.end_rename(true);
         self.tip = None;
         let t = self.tabs.remove(i);
-        t.sh.pty.kill();
+        for p in &t.panes {
+            p.sh.pty.kill();
+        }
+        // Lo que apuntaba a una pestaña o un panel por su posición deja de valer.
+        self.side_hover = None;
+        self.sep_drag = None;
+        self.drag_tab = None;
+        self.selecting = false;
+        self.mouse_btn = None;
+        self.link = None;
+        self.palette = None;
         if self.tabs.is_empty() {
             // En la siguiente vuelta del bucle: cerrarla avisa (windowWillClose:) y eso
             // necesita el estado, que ahora está en uso. En el modo Quake, cerrar no saca de
@@ -963,7 +1072,7 @@ impl Ui {
     }
 
     fn index_of(&self, id: usize) -> Option<usize> {
-        self.tabs.iter().position(|t| t.sh.id == id)
+        self.tabs.iter().position(|t| t.id == id)
     }
 
     /// El ratón pasa a estar sobre otra cosa de la barra: lo ilumina y, si es otra
@@ -995,9 +1104,9 @@ impl Ui {
         let stale = t.stats.as_ref().is_none_or(|s| s.at.elapsed() >= Duration::from_millis(900));
         if self.tip.is_none() && self.hover_at.elapsed() >= Duration::from_millis(700) {
             t.refresh_stats();
-            self.tip = Some(t.sh.id);
+            self.tip = Some(t.id);
             self.redraw();
-        } else if self.tip == Some(t.sh.id) && stale {
+        } else if self.tip == Some(t.id) && stale {
             t.refresh_stats();
             self.redraw();
         }
@@ -1009,7 +1118,7 @@ impl Ui {
         self.tip = None;
         let Some(t) = self.tabs.get(i) else { return };
         let text = t.name.clone().unwrap_or_else(|| strip_status(tab_label(&t.title)).to_string());
-        self.rename = Some(Rename { id: t.sh.id, text, all: true });
+        self.rename = Some(Rename { id: t.id, text, all: true });
         self.redraw();
     }
 
@@ -1075,9 +1184,16 @@ impl Ui {
     /// Los procesos de una pestaña y los que siguen vivos tras la última orden (con la
     /// shell esperando y sin agente: servidores olvidados, `npm run dev`…).
     fn leftovers(&self, i: usize) -> (Stats, Vec<u32>) {
-        let t = &self.tabs[i];
-        let st = tab_stats(t.sh.pty.pid as u32, None);
-        let left = if t.idle() { st.others(t.sh.pty.pid as u32).iter().map(|p| p.pid).collect() } else { Vec::new() };
+        // Los de todos sus paneles.
+        let mut all = self.tabs[i].panes.iter().map(leftovers_of);
+        let (mut st, mut left) = all.next().unwrap_or_else(|| (tab_stats(0, None), Vec::new()));
+        for (s, l) in all {
+            st.procs.extend(s.procs);
+            st.mem += s.mem;
+            st.cpu_time += s.cpu_time;
+            left.extend(l);
+        }
+        st.procs.sort_by(|a, b| b.mem.cmp(&a.mem));
         (st, left)
     }
 
@@ -1087,7 +1203,7 @@ impl Ui {
         self.tip = None;
         self.redraw();
         let (st, left) = self.leftovers(i);
-        let id = self.tabs[i].sh.id;
+        let id = self.tabs[i].id;
         unsafe {
             let m = msg![Id; msg![Id; cls("NSMenu"), "alloc"], "init"];
             msg![(); m, "setAutoenablesItems:", false; bool];
@@ -1136,9 +1252,10 @@ impl Ui {
     fn cell_at(&self, p: Point) -> Pos {
         let tab = &self.tabs[self.active];
         let t = tab.sh.term();
+        let (ox, oy) = self.origin();
         // Al borde más cercano (como en Windows): elegir desde la mitad de una letra la incluye.
-        let col = ((p.x - PAD + self.fonts.cw / 2.0) / self.fonts.cw).max(0.0) as usize;
-        let row = (((p.y - BAR_H - PAD) / self.fonts.ch).max(0.0) as usize).min(t.rows - 1);
+        let col = ((p.x - ox + self.fonts.cw / 2.0) / self.fonts.cw).max(0.0) as usize;
+        let row = (((p.y - oy) / self.fonts.ch).max(0.0) as usize).min(t.rows - 1);
         let top = t.scrollback.len() - tab.scroll.min(t.scrollback.len());
         (t.sb_base + (top + row) as u64, col.min(t.cols))
     }
@@ -1146,8 +1263,9 @@ impl Ui {
     /// La celda bajo el punto (columna y fila de la pantalla, desde 0), o None fuera del texto.
     fn screen_cell(&self, p: Point) -> Option<(usize, usize)> {
         let t = self.tabs[self.active].sh.term();
-        let (x, y) = (p.x - PAD, p.y - BAR_H - PAD);
-        (x >= 0.0 && y >= 0.0).then(|| (((x / self.fonts.cw) as usize).min(t.cols - 1), ((y / self.fonts.ch) as usize).min(t.rows - 1)))
+        let (ox, oy) = self.origin();
+        let (x, y) = (p.x - ox, p.y - oy);
+        (x >= 0.0 && y >= 0.0 && self.in_pane(p)).then(|| (((x / self.fonts.cw) as usize).min(t.cols - 1), ((y / self.fonts.ch) as usize).min(t.rows - 1)))
     }
 
     /// Palabra bajo una celda, como selección. Cuentan como parte de la palabra los
@@ -1241,7 +1359,7 @@ impl Ui {
 
     /// Con ⌘ pulsada, el enlace bajo el ratón se subraya (y el puntero pasa a ser la mano).
     fn update_link(&mut self, p: Point, flags: u64) {
-        let link = if flags & (1 << 20) != 0 && p.y >= BAR_H { self.link_at(p).map(|(l, (a, b), _)| (l, a, b)) } else { None };
+        let link = if flags & (1 << 20) != 0 && self.in_pane(p) { self.link_at(p).map(|(l, (a, b), _)| (l, a, b)) } else { None };
         if link != self.link {
             self.link = link;
             unsafe {
@@ -1254,7 +1372,7 @@ impl Ui {
 
     /// Arrastrando una pestaña: pasa al hueco que hay bajo el ratón.
     fn drag_to(&mut self, x: f64) {
-        let Some(i) = self.drag_tab else { return };
+        let Some(i) = self.drag_tab.filter(|&i| i < self.tabs.len()) else { return };
         let b = self.bar();
         let j = (((x - b.tab0).max(0.0) / b.tab_w) as usize).min(self.tabs.len() - 1);
         if j != i {
@@ -1395,47 +1513,75 @@ impl Ui {
 
     fn draw(&mut self, ctx: Id) {
         let bounds = self.bounds();
+        unsafe {
+            fill_rect(ctx, bounds, BG);
+            CGContextSetTextMatrix(ctx, Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 0.0 });
+        }
+        // La rejilla de cada panel sigue a su trozo de la ventana (en todas las pestañas: los
+        // programas de fondo también se enteran).
+        self.layout();
+        let (n, focus) = (self.tabs[self.active].panes.len(), self.tabs[self.active].focus);
+        for pi in 0..n {
+            self.draw_pane(ctx, pi, pi == focus);
+        }
+        if n > 1 {
+            let focused = unsafe { msg![bool; self.win, "isKeyWindow"] };
+            let mut seps = Vec::new();
+            paneles::seps_of(&self.tabs[self.active].layout, self.area(), &mut Vec::new(), &mut seps);
+            let f = self.tabs[self.active].frame;
+            unsafe {
+                for sp in &seps {
+                    fill_rect(ctx, sp.line, TAB_HOVER);
+                }
+                // El panel activo, con una raya arriba.
+                fill_rect(ctx, rect(f.o.x, f.o.y, f.s.w, 2.0), if focused { LINK } else { TAB_HOVER });
+            }
+        }
+        if self.side {
+            unsafe { self.draw_side(ctx, bounds.s.h) };
+        }
+        if let Some(f) = &self.find {
+            unsafe { self.draw_find(ctx, f, bounds.s.w) };
+        }
+        self.draw_bar(ctx, bounds.s.w);
+        if self.palette.is_some() {
+            unsafe { self.draw_palette(ctx) };
+        }
+    }
+
+    /// Un panel de la pestaña activa: su texto, la selección, lo encontrado y el cursor.
+    fn draw_pane(&mut self, ctx: Id, pi: usize, is_focus: bool) {
         let (cw, chh, asc) = (self.fonts.cw, self.fonts.ch, self.fonts.ascent);
         let fill = |c: u32, r: Rect| unsafe {
             let (r_, g, b) = rgbf(c);
             CGContextSetRGBFillColor(ctx, r_, g, b, 1.0);
             CGContextFillRect(ctx, r);
         };
-        fill(BG, bounds);
-        unsafe { CGContextSetTextMatrix(ctx, Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 0.0 }) };
-
-        // La rejilla sigue al tamaño de la ventana (en todas las pestañas: los programas de
-        // fondo también se enteran).
-        let cols = (((bounds.s.w - 2.0 * PAD) / cw) as usize).max(2);
-        let rows = (((bounds.s.h - BAR_H - 2.0 * PAD) / chh) as usize).max(1);
-        for tab in &self.tabs {
-            let mut t = tab.sh.term();
-            if cols != t.cols || rows != t.rows {
-                t.resize(cols, rows);
-                tab.sh.pty.resize(cols as u16, rows as u16);
-            }
-        }
-
-        let tab = &mut self.tabs[self.active];
+        let tab = &mut self.tabs[self.active].panes[pi];
+        let frame = tab.frame;
+        let (ox, oy) = (frame.o.x + PAD, frame.o.y + PAD);
         let sh = tab.sh.clone();
         let t = sh.term();
         tab.scroll = tab.scroll.min(t.scrollback.len());
         let top = t.scrollback.len() - tab.scroll;
         let sel = tab.selection();
         let cursor = (tab.scroll == 0 && t.cursor_visible).then_some((t.cx, t.cy));
-        let focused = unsafe { msg![bool; self.win, "isKeyWindow"] };
+        // Sin foco (la ventana o el panel), el cursor es un contorno.
+        let focused = is_focus && unsafe { msg![bool; self.win, "isKeyWindow"] };
         // Forma pedida por el programa (DECSCUSR): 3-4 subrayado, 5-6 barra; si no, bloque.
-        // Sin foco, un contorno.
         let block = focused && !matches!(t.cursor_style, 3..=6);
-        let y0 = BAR_H + PAD;
         let (find, cur_hit) = match &self.find {
-            Some(f) => (f.hits.as_slice(), f.hits.get(f.cur).copied()),
-            None => (&[][..], None),
+            Some(f) if is_focus => (f.hits.as_slice(), f.hits.get(f.cur).copied()),
+            _ => (&[][..], None),
         };
+        unsafe {
+            CGContextSaveGState(ctx);
+            CGContextClipToRect(ctx, frame);
+        }
 
         for y in 0..t.rows {
             let Some(row) = t.line(top + y) else { break };
-            let py = y0 + y as f64 * chh;
+            let py = oy + y as f64 * chh;
             for (x, cell) in row.iter().enumerate().take(t.cols) {
                 if cell.wide == 2 {
                     continue;
@@ -1459,7 +1605,7 @@ impl Ui {
                 if sel.is_some_and(|(s, e)| abs >= s && abs < e) {
                     bg = SEL_BG;
                 }
-                let hovered = self.link.is_some_and(|(l, a, b)| l == line && x >= a && x < b);
+                let hovered = is_focus && self.link.is_some_and(|(l, a, b)| l == line && x >= a && x < b);
                 if hovered {
                     fg = LINK;
                 }
@@ -1467,7 +1613,7 @@ impl Ui {
                     (fg, bg) = (BG, CURSOR);
                 }
                 let w = if cell.wide == 1 { 2.0 } else { 1.0 };
-                let px = PAD + x as f64 * cw;
+                let px = ox + x as f64 * cw;
                 if bg != BG {
                     fill(bg, rect(px.floor(), py, (cw * w).ceil(), chh));
                 }
@@ -1494,7 +1640,7 @@ impl Ui {
                 }
             }
             if let Some((cx, _)) = cursor.filter(|&(_, cy)| cy == y) {
-                let x = PAD + cx as f64 * cw;
+                let x = ox + cx as f64 * cw;
                 let wide = row.get(cx).is_some_and(|c| c.wide == 1);
                 let w = if wide { 2.0 * cw } else { cw };
                 if !focused {
@@ -1509,14 +1655,12 @@ impl Ui {
             }
         }
         drop(t);
-        if let Some(f) = &self.find {
-            unsafe { self.draw_find(ctx, f, bounds.s.w) };
-        }
-        self.draw_bar(ctx, bounds.s.w);
+        unsafe { CGContextRestoreGState(ctx) };
     }
 
     /// Recuadro de búsqueda arriba a la derecha (como `draw_find` de app.rs).
-    unsafe fn draw_find(&self, ctx: Id, f: &Find, w: f64) {
+    unsafe fn draw_find(&self, ctx: Id, f: &Find, _w: f64) {
+        let fr = self.tabs[self.active].frame;
         let status = if f.query.is_empty() {
             "Enter: más antiguo · ⇧Enter: más nuevo · Esc".to_string()
         } else if f.hits.is_empty() {
@@ -1526,7 +1670,7 @@ impl Ui {
         };
         let s = format!("buscar: {}▏  {status}", f.query);
         let bw = text_width(self.ui_font, &s) + 28.0;
-        let r = rect((w - bw - PAD - 8.0).max(4.0), BAR_H + 6.0, bw, 28.0);
+        let r = rect((fr.o.x + fr.s.w - bw - PAD - 8.0).max(fr.o.x + 4.0), fr.o.y + 6.0, bw, 28.0);
         round_fill(ctx, rect(r.o.x - 1.0, r.o.y - 1.0, r.s.w + 2.0, r.s.h + 2.0), 7.0, CURSOR, false);
         round_fill(ctx, r, 6.0, TAB_BG, false);
         let fg = if !f.query.is_empty() && f.hits.is_empty() { ANSI[1] } else { FG };
@@ -1560,12 +1704,12 @@ impl Ui {
                 let isz = 16.0;
                 let ix = if narrow { r.o.x + (r.s.w - isz) / 2.0 } else { r.o.x + 12.0 };
                 draw_image(ctx, lucqa, ix, mid - isz / 2.0, isz);
-                if let Some(c) = t.dot() {
+                if let Some(c) = t.tab_dot() {
                     let (x, y) = (ix + isz - 4.0, mid + isz / 2.0 - 4.0);
                     fill_oval(ctx, rect(x - 5.0, y - 5.0, 10.0, 10.0), if active { BG } else { BAR_BG });
                     fill_oval(ctx, rect(x - 4.0, y - 4.0, 8.0, 8.0), c);
                 }
-                let editing = self.rename.as_ref().is_some_and(|r| r.id == t.sh.id);
+                let editing = self.rename.as_ref().is_some_and(|r| r.id == t.id);
                 if !narrow && !editing {
                     let fg = if active { if focused { FG } else { TAB_DIM } } else if hov { FG } else { TAB_DIM };
                     let x = ix + isz + 8.0;
@@ -1939,7 +2083,10 @@ extern "C" fn dirty(this: Id, _: Sel) {
         let active = u.active;
         let mut title = false;
         for (i, t) in u.tabs.iter_mut().enumerate() {
-            title |= t.update(looking && i == active) && i == active;
+            let focus = t.focus;
+            for (pi, p) in t.panes.iter_mut().enumerate() {
+                title |= p.update(looking && i == active && pi == focus) && i == active;
+            }
         }
         if title {
             u.sync_title();
@@ -1970,7 +2117,15 @@ extern "C" fn tick(_: Id, _: Sel, _timer: Id) {
         let active = u.active;
         let mut changed = false;
         for (i, t) in u.tabs.iter_mut().enumerate() {
-            changed |= t.tick(looking && i == active);
+            let focus = t.focus;
+            for (pi, p) in t.panes.iter_mut().enumerate() {
+                changed |= p.tick(looking && i == active && pi == focus);
+            }
+        }
+        // «hace 2 min» de la lista de agentes, al día (solo la lista, cada pocos segundos).
+        if u.side && u.tabs.iter().any(|t| t.panes.iter().any(|p| p.agent != Agent::No)) && paneles::side_due() {
+            let h = u.bounds().s.h;
+            unsafe { msg![(); u.view, "setNeedsDisplayInRect:", rect(0.0, BAR_H, u.side_w(), h - BAR_H); Rect] };
         }
         if changed {
             u.redraw();
@@ -1981,20 +2136,22 @@ extern "C" fn tick(_: Id, _: Sel, _timer: Id) {
     });
 }
 
-/// La shell de una pestaña terminó (`n`: el id de su pestaña): se cierra la pestaña.
+/// La shell de un panel terminó (`n`: su id): se cierra el panel (o la pestaña, si era el
+/// único).
 extern "C" fn shell_exit(_: Id, _: Sel, n: Id) {
     let id = unsafe { msg![u64; n, "unsignedLongLongValue"] } as usize;
-    with_ui(|u| {
-        if let Some(i) = u.tabs.iter().position(|t| t.sh.id == id) {
-            u.close(i);
-        }
-    });
+    with_ui(|u| u.pane_exited(id));
 }
 
 extern "C" fn key_down(_: Id, _: Sel, ev: Id) {
     let flags = unsafe { msg![u64; ev, "modifierFlags"] };
     let (shift, opt, ctrl) = (flags & (1 << 17) != 0, flags & (1 << 19) != 0, flags & (1 << 18) != 0);
     let code = unsafe { msg![u16; ev, "keyCode"] };
+    // ⌘⌥ + flechas: al panel de ese lado (como en iTerm2).
+    if flags & (1 << 20) != 0 && opt && (123..=126).contains(&code) && !with_ui(|u| u.palette.is_some()).unwrap_or(true) {
+        with_ui(|u| u.focus_dir(code));
+        return;
+    }
     if flags & (1 << 20) != 0 {
         // ⌘↑ / ⌘↓: al prompt anterior / siguiente (marcas OSC 133 de la shell). Lo demás
         // con ⌘ son atajos del menú (ya se trataron antes de llegar aquí).
@@ -2003,9 +2160,9 @@ extern "C" fn key_down(_: Id, _: Sel, ev: Id) {
         }
         return;
     }
-    // Renombrando una pestaña o buscando: las teclas son para eso.
+    // La paleta abierta, renombrando una pestaña o buscando: las teclas son para eso.
     let chars = string(unsafe { msg![Id; ev, "characters"] });
-    if with_ui(|u| u.rename_key(code, &chars) || u.find_key(code, &chars, shift)).unwrap_or(false) {
+    if with_ui(|u| u.palette_key(code, &chars) || u.rename_key(code, &chars) || u.find_key(code, &chars, shift)).unwrap_or(false) {
         return;
     }
     // Mayús+RePág / Mayús+AvPág: una pantalla del historial.
@@ -2099,6 +2256,11 @@ extern "C" fn scroll_wheel(this: Id, _: Sel, ev: Id) {
     let (dy, precise, flags) = unsafe { (msg![f64; ev, "scrollingDeltaY"], msg![bool; ev, "hasPreciseScrollingDeltas"], msg![u64; ev, "modifierFlags"]) };
     let p = mouse_point(this, ev);
     with_ui(|u| {
+        // Con la paleta abierta, la rueda mueve su lista.
+        if u.palette.is_some() {
+            u.palette_wheel(dy);
+            return;
+        }
         let ch = u.fonts.ch;
         let a = u.tab();
         a.wheel += if precise { dy } else { dy * ch * 3.0 };
@@ -2161,6 +2323,24 @@ extern "C" fn mouse_down(this: Id, _: Sel, ev: Id) {
     let p = mouse_point(this, ev);
     let (clicks, flags) = unsafe { (msg![isize; ev, "clickCount"], msg![u64; ev, "modifierFlags"]) };
     let after = with_ui(|u| {
+        // La paleta abierta: un clic en una orden la ejecuta y uno fuera la cierra.
+        if u.palette.is_some() {
+            u.palette_click(p);
+            return After::Nothing;
+        }
+        if p.y >= BAR_H && u.side_click(p, flags) {
+            return After::Nothing;
+        }
+        // Una raya entre paneles: arrastrarla los redimensiona. Un clic en otro panel lo
+        // deja activo.
+        if p.y >= BAR_H {
+            if let Some(sp) = u.sep_at(p) {
+                u.sep_drag = Some((sp.path, sp.down, sp.area));
+                return After::Nothing;
+            }
+            // Un clic en otro panel lo deja activo, y el clic sigue contando allí.
+            u.focus_pane_at(p);
+        }
         // Un clic fuera del recuadro del nombre lo guarda.
         if let Some(i) = u.rename.as_ref().and_then(|r| u.index_of(r.id)) {
             let f = rename_field(&u.bar(), i);
@@ -2233,6 +2413,10 @@ extern "C" fn mouse_dragged(this: Id, _: Sel, ev: Id) {
     let p = mouse_point(this, ev);
     let flags = unsafe { msg![u64; ev, "modifierFlags"] };
     with_ui(|u| {
+        if u.sep_drag.is_some() {
+            u.sep_drag_to(p);
+            return;
+        }
         if u.drag_tab.is_some() {
             u.drag_to(p.x);
             return;
@@ -2258,6 +2442,9 @@ extern "C" fn mouse_up(this: Id, _: Sel, ev: Id) {
     let flags = unsafe { msg![u64; ev, "modifierFlags"] };
     with_ui(|u| {
         u.drag_tab = None;
+        if u.sep_drag.take().is_some() {
+            return;
+        }
         if let Some(b) = u.mouse_btn {
             u.mouse_report(p, b, true, flags);
             u.mouse_btn = None;
@@ -2282,6 +2469,7 @@ extern "C" fn mouse_moved(this: Id, _: Sel, ev: Id) {
     with_ui(|u| {
         let hit = if p.y < BAR_H { u.bar().hit(p) } else { None };
         u.set_hover(hit);
+        u.side_move(p);
         if p.y >= BAR_H && u.mouse_btn.is_none() {
             u.mouse_report(p, 35, false, flags);
         }
@@ -2292,6 +2480,9 @@ extern "C" fn mouse_moved(this: Id, _: Sel, ev: Id) {
 extern "C" fn mouse_exited(_: Id, _: Sel, _ev: Id) {
     with_ui(|u| {
         u.set_hover(None);
+        if u.side_hover.take().is_some() {
+            u.redraw();
+        }
         if u.link.take().is_some() {
             u.redraw();
         }
@@ -2317,7 +2508,10 @@ extern "C" fn other_mouse_down(this: Id, _: Sel, ev: Id) {
             if let Some(BarHit::Tab(i) | BarHit::Close(i)) = u.bar().hit(p) {
                 u.close(i);
             }
-        } else if u.mouse_report(p, 1, false, flags) {
+            return;
+        }
+        u.focus_pane_at(p);
+        if u.mouse_report(p, 1, false, flags) {
             u.mouse_btn = Some(1);
         }
     });
@@ -2386,6 +2580,13 @@ extern "C" fn option(_: Id, _: Sel, sender: Id) {
     if key == "LUCQA_FONT" || key == "LUCQA_FONT_SIZE" {
         with_ui(|u| u.set_font(saved_pt()));
     }
+    if key == "LUCQA_AGENT_LIST" {
+        with_ui(|u| {
+            u.side = value.trim() == "1";
+            u.side_hover = None;
+            u.redraw();
+        });
+    }
 }
 
 /// ⌘, : el menú de la ▾ (con Opciones al final), como Ctrl+, en Windows.
@@ -2418,7 +2619,12 @@ extern "C" fn perform_drag(_: Id, _: Sel, info: Id) -> bool {
 /// Clic derecho en una pestaña: su menú.
 extern "C" fn right_mouse_down(this: Id, _: Sel, ev: Id) {
     let p = mouse_point(this, ev);
+    if with_ui(|u| u.palette.is_some() || (u.side && p.x < u.side_w() && p.y >= BAR_H)).unwrap_or(true) {
+        return; // la paleta o la lista de agentes: sin menú
+    }
     if p.y >= BAR_H {
+        // El clic derecho es del panel donde cae (copia o pega allí).
+        with_ui(|u| u.focus_pane_at(p));
         let flags = unsafe { msg![u64; ev, "modifierFlags"] };
         let reported = with_ui(|u| {
             let r = u.mouse_report(p, 2, false, flags);
@@ -2480,8 +2686,8 @@ extern "C" fn menu_close(_: Id, _: Sel, sender: Id) {
 
 extern "C" fn menu_close_others(_: Id, _: Sel, sender: Id) {
     with_ui(|u| {
-        let Some(keep) = menu_tab(u, sender).map(|i| u.tabs[i].sh.id) else { return };
-        while let Some(i) = u.tabs.iter().position(|t| t.sh.id != keep) {
+        let Some(keep) = menu_tab(u, sender).map(|i| u.tabs[i].id) else { return };
+        while let Some(i) = u.tabs.iter().position(|t| t.id != keep) {
             u.close(i);
         }
     });
@@ -2636,15 +2842,25 @@ extern "C" fn paste(_: Id, _: Sel, _sender: Id) {
     if text.is_empty() {
         return;
     }
+    // Con la paleta abierta, a lo que se busca.
+    if with_ui(|u| u.palette.is_some()).unwrap_or(false) {
+        with_ui(|u| u.palette_insert(text.lines().next().unwrap_or("").trim()));
+        return;
+    }
     // Renombrando: la primera línea va al nombre.
     if with_ui(|u| u.rename.is_some()).unwrap_or(false) {
         with_ui(|u| u.rename_insert(text.lines().next().unwrap_or("").trim()));
         return;
     }
-    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    let text = crate::vt::clean_paste(&text).replace("\r\n", "\n").replace('\r', "\n");
     with_ui(|u| {
         let t = u.tab();
-        let bracketed = t.sh.term().bracketed_paste;
+        let (bracketed, editor) = {
+            let term = t.sh.term();
+            (term.bracketed_paste, term.line_editor)
+        };
+        // Al editor de lucqa, los saltos como \n: así no los toma por Enter.
+        let text = if editor && !bracketed { text } else { text.replace('\n', "\r") };
         let data = if bracketed { format!("\x1b[200~{text}\x1b[201~") } else { text };
         t.send(data.as_bytes());
         u.redraw();
@@ -2662,12 +2878,26 @@ extern "C" fn new_tab(_: Id, _: Sel, _sender: Id) {
     });
 }
 
+/// ⌘W: cierra el panel activo (o la pestaña, si es el único).
 extern "C" fn close_tab(_: Id, _: Sel, _sender: Id) {
-    with_ui(|u| u.close(u.active));
+    with_ui(|u| u.close_pane());
 }
 
 extern "C" fn next_tab(_: Id, _: Sel, _sender: Id) {
     with_ui(|u| u.select((u.active + 1) % u.tabs.len()));
+}
+
+/// ⌘⇧A: a la siguiente pestaña cuyo agente pide algo (ver `status::next_needing`).
+extern "C" fn next_agent(_: Id, _: Sel, _sender: Id) {
+    with_ui(|u| {
+        // Todos los paneles, por orden; el de ahora va el último.
+        let all = u.all_panes();
+        let states: Vec<_> = all.iter().map(|&(i, p)| (u.tabs[i].panes[p].agent, u.tabs[i].panes[p].unseen)).collect();
+        let cur = all.iter().position(|&(i, p)| i == u.active && p == u.tabs[i].focus).unwrap_or(0);
+        if let Some(k) = next_needing(&states, cur) {
+            u.go_pane(all[k].0, all[k].1);
+        }
+    });
 }
 
 extern "C" fn prev_tab(_: Id, _: Sel, _sender: Id) {
@@ -2716,8 +2946,14 @@ fn view_class() -> Id {
         add_method(c, "lucqaNewTab:", new_tab as *const c_void, "v@:@");
         add_method(c, "lucqaCloseTab:", close_tab as *const c_void, "v@:@");
         add_method(c, "lucqaNextTab:", next_tab as *const c_void, "v@:@");
+        add_method(c, "lucqaNextAgent:", next_agent as *const c_void, "v@:@");
         add_method(c, "lucqaPrevTab:", prev_tab as *const c_void, "v@:@");
         add_method(c, "lucqaDirty", dirty as *const c_void, "v@:");
+        add_method(c, "lucqaToggleSide:", paneles::toggle_side as *const c_void, "v@:@");
+        add_method(c, "lucqaPalette:", paneles::toggle_palette as *const c_void, "v@:@");
+        add_method(c, "lucqaSplitRight:", paneles::split_right as *const c_void, "v@:@");
+        add_method(c, "lucqaSplitDown:", paneles::split_down as *const c_void, "v@:@");
+        add_method(c, "lucqaRenameActive:", paneles::rename_active as *const c_void, "v@:@");
         add_method(c, "lucqaExit:", shell_exit as *const c_void, "v@:@");
         add_method(c, "lucqaTick:", tick as *const c_void, "v@:@");
         objc_registerClassPair(c);
@@ -2734,8 +2970,8 @@ extern "C" fn window_will_close(_: Id, _: Sel, _note: Id) {
         std::mem::take(&mut u.tabs)
     })
     .unwrap_or_default();
-    for t in tabs {
-        t.sh.pty.kill();
+    for p in tabs.iter().flat_map(|t| t.panes.iter()) {
+        p.sh.pty.kill();
     }
 }
 
@@ -2825,6 +3061,12 @@ fn menu(app: Id) {
                     sep(),
                     item("Pestaña siguiente", "lucqaNextTab:", "]", CMD | SHIFT),
                     item("Pestaña anterior", "lucqaPrevTab:", "[", CMD | SHIFT),
+                    item("Ir al agente que te necesita", "lucqaNextAgent:", "a", CMD | SHIFT),
+                    item("Lista de agentes", "lucqaToggleSide:", "b", CMD | SHIFT),
+                    item("Paleta de órdenes", "lucqaPalette:", "p", CMD | SHIFT),
+                    sep(),
+                    item("Dividir a la derecha", "lucqaSplitRight:", "d", CMD),
+                    item("Dividir abajo", "lucqaSplitDown:", "d", CMD | SHIFT),
                 ],
             ),
             submenu("Edición", &[item("Copiar", "copy:", "c", CMD), item("Pegar", "paste:", "v", CMD), sep(), item("Buscar", "lucqaFind:", "f", CMD)]),
@@ -2900,6 +3142,8 @@ pub fn main() {
         let pt = saved_pt();
         let fonts = Fonts::new(pt);
         let ui_font = CTFontCreateUIFontForLanguage(2 /* la del sistema */, 12.5, NIL);
+        let ui_bold = CTFontCreateUIFontForLanguage(3 /* la del sistema, en negrita */, 12.5, NIL);
+        let ui_small = CTFontCreateUIFontForLanguage(2, 11.0, NIL);
         let (w, h) = (100.0 * fonts.cw + 2.0 * PAD, 30.0 * fonts.ch + 2.0 * PAD + BAR_H);
         // titulada, cerrable, minimizable, redimensionable y con el contenido bajo la barra
         // de título: la barra de pestañas la dibujamos nosotros, con los botones encima.
@@ -2944,7 +3188,7 @@ pub fn main() {
 
         UI.with(|u| {
             *u.borrow_mut() =
-                Some(Ui { fonts, ui_font, icons: HashMap::new(), tabs: Vec::new(), active: 0, next_id: 0, win, view, hover: None, hover_at: Instant::now(), tip: None, rename: None, pt, selecting: false, mouse_btn: None, drag_tab: None, link: None, find: None, zoom: 0.0, tab0: if quake { 12.0 } else { TAB0 }, quake, pending: None, badge: String::new(), session_saved: false, session_sig: String::new(), session_at: Instant::now() })
+                Some(Ui { fonts, ui_font, icons: HashMap::new(), tabs: Vec::new(), active: 0, next_id: 0, win, view, hover: None, hover_at: Instant::now(), tip: None, rename: None, pt, selecting: false, mouse_btn: None, drag_tab: None, link: None, find: None, zoom: 0.0, tab0: if quake { 12.0 } else { TAB0 }, quake, pending: None, badge: String::new(), session_saved: false, session_sig: String::new(), session_at: Instant::now(), ui_bold, ui_small, side: env::var("LUCQA_AGENT_LIST").is_ok_and(|v| v.trim() == "1"), side_hover: None, palette: None, sep_drag: None, sep_hover: false })
         });
         // Las pestañas de la última vez (si se abre sin orden y fuera del modo Quake) o una nueva.
         let restored = !quake && args.is_empty() && with_ui_raw(sistema::restore_session).unwrap_or(false);
@@ -2996,7 +3240,7 @@ fn test_mode(args: &[String]) {
             continue;
         }
         if let Some(p) = line.strip_prefix("<PASTE>") {
-            sh.pty.write(p.replace("<P>", "\r").as_bytes());
+            sh.pty.write(p.replace("<P>", "\n").as_bytes());
             thread::sleep(Duration::from_millis(500));
             collect(&mut sh.term());
             continue;
@@ -3026,7 +3270,7 @@ fn test_mode(args: &[String]) {
             for (k, v) in [
                 ("<ALT-E>", "\x1be"), ("<ALT-.>", "\x1b."), ("<S-LEFT>", "\x1b[1;2D"), ("<S-RIGHT>", "\x1b[1;2C"),
                 ("<S-HOME>", "\x1b[1;2H"), ("<CS-LEFT>", "\x1b[1;6D"), ("<CTRL-A>", "\x01"), ("<CTRL-X>", "\x18"),
-                ("<CTRL-Z>", "\x1a"), ("<P>", "\r"), ("<TAB>", "\t"), ("<ENTER>", "\r"), ("<UP>", "\x1b[A"),
+                ("<CTRL-Z>", "\x1a"), ("<P>", "\n"), ("<TAB>", "\t"), ("<ENTER>", "\r"), ("<UP>", "\x1b[A"),
                 ("<DOWN>", "\x1b[B"), ("<LEFT>", "\x1b[D"), ("<RIGHT>", "\x1b[C"), ("<HOME>", "\x1b[H"), ("<END>", "\x1b[F"),
                 ("<DEL>", "\x1b[3~"), ("<CTRL-LEFT>", "\x1b[1;5D"), ("<CTRL-RIGHT>", "\x1b[1;5C"), ("<CTRL-R>", "\x12"),
                 ("<CTRL-W>", "\x17"), ("<CTRL-U>", "\x15"), ("<ESC>", "\x1b"), ("<BS>", "\x7f"), ("<CTRL-C>", "\x03"),
@@ -3095,5 +3339,6 @@ mod tests {
     }
 }
 
-// Al final: usa las macros (`msg!`) y todo lo de arriba.
+// Al final: usan las macros (`msg!`) y todo lo de arriba.
+mod paneles;
 mod sistema;
