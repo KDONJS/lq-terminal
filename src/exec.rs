@@ -50,6 +50,7 @@ enum Out {
     Inherit,
     File(File),
     Pipe,
+    Stderr, // >&2
 }
 
 /// Mensaje de error del sistema sin el sufijo " (os error N)".
@@ -138,18 +139,27 @@ fn stage(sh: &mut Shell, cmd: &Cmd, is_last: bool, alone: bool, prev: Input, fee
                 Err(e) => return fail(format!("{p}: {}", msg(&e))),
             }
         }
+        None if cmd.redir.out_to_err => Out::Stderr,
         None if !is_last => Out::Pipe,
         None => Out::Inherit,
     };
     let mut err = match &cmd.redir.stderr {
         Some(w) => {
             let p = w.expand(last).0;
-            match open_out(&p, false) {
+            match open_out(&p, cmd.redir.err_append) {
                 Ok(f) => Some(f),
                 Err(e) => return fail(format!("{p}: {}", msg(&e))),
             }
         }
         None => None,
+    };
+    // `>&2` con los errores a un archivo: la salida va a ese archivo.
+    let out = match (out, &err) {
+        (Out::Stderr, Some(f)) => match f.try_clone() {
+            Ok(f) => Out::File(f),
+            Err(e) => return fail(msg(&e)),
+        },
+        (o, _) => o,
     };
 
     // Solo redirecciones (p. ej. `> vacio.txt`): el archivo ya se creó.
@@ -196,6 +206,9 @@ fn stage(sh: &mut Shell, cmd: &Cmd, is_last: bool, alone: bool, prev: Input, fee
         let mut next = None;
         match out {
             Out::Inherit => {}
+            Out::Stderr => {
+                c.stdout(std::process::Stdio::from(io::stderr()));
+            }
             Out::File(f) => {
                 if cmd.redir.err_to_out {
                     c.stderr(f.try_clone()?);
@@ -245,6 +258,7 @@ fn run_builtin(sh: &mut Shell, argv: &[String], input: Input, out: Out, err: Opt
     let piped = matches!(out, Out::Pipe);
     let tty = matches!(out, Out::Inherit) && io::IsTerminal::is_terminal(&io::stdout());
     let mut buf = Vec::new();
+    let mut to_err = io::stderr();
     let mut so = io::stdout().lock();
     let mut se = io::stderr().lock();
     let code = {
@@ -256,6 +270,7 @@ fn run_builtin(sh: &mut Shell, argv: &[String], input: Input, out: Out, err: Opt
             }
             Out::Pipe => &mut buf,
             Out::Inherit => &mut so,
+            Out::Stderr => &mut to_err,
         };
         let mut fe;
         let err: &mut dyn Write = match err {
@@ -284,7 +299,8 @@ fn open_out(p: &str, append: bool) -> io::Result<File> {
 }
 
 fn dev_null(p: &str) -> &str {
-    if p == "/dev/null" {
+    // En Windows /dev/null es NUL; en macOS y Linux existe de verdad.
+    if cfg!(windows) && p == "/dev/null" {
         "NUL"
     } else {
         p
