@@ -123,7 +123,11 @@ fn interactive(sh: &mut shell::Shell, norc: bool) -> ! {
             // Por si el último programa dejó la consola en otro modo.
             term::set_input_mode(mode);
             term::enable_vt();
+            let t_prompt = std::time::Instant::now();
             let (prompt, title) = prompt::render(sh.last, took, fresh);
+            if t_prompt.elapsed() >= std::time::Duration::from_secs(1) {
+                editor::log_wait(&format!("shell: dibujar el prompt tardó {:.1} s", t_prompt.elapsed().as_secs_f64()));
+            }
             fresh = false;
             term::set_title(sh.title.as_deref().unwrap_or(&title));
             if osc_cwd {

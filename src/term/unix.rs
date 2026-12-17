@@ -279,7 +279,9 @@ fn decode() -> io::Result<Key> {
                 Key { alt: true, ..decode()? }
             }
         },
-        0x0D | 0x0A => key(VK_RETURN, 0x0D),
+        0x0D => key(VK_RETURN, 0x0D),
+        // \n: salto de línea de un pegado (lucqa-term lo manda así) o Ctrl+J; no ejecuta.
+        0x0A => Key { ctrl: true, ..key(VK_RETURN, 0x0A) },
         0x09 => key(VK_TAB, 0x09),
         0x7F => key(VK_BACK, 0x08),
         // Ctrl+Retroceso suele mandar 0x08: borra la palabra, como en Windows.
@@ -421,4 +423,9 @@ pub fn local_time(ft: u64) -> SysTime {
         second: tm.sec as u16,
         ms: ((ft / 10_000) % 1000) as u16,
     }
+}
+
+/// En Unix las rutas de red montadas parecen locales: no se distinguen.
+pub fn is_remote(_p: &str) -> bool {
+    false
 }

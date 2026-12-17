@@ -170,8 +170,12 @@ pub enum Tok {
     Out,      // >
     Append,   // >>
     In,       // <
-    ErrOut,   // 2>
-    ErrToOut, // 2>&1
+    ErrOut,    // 2>
+    ErrAppend, // 2>>
+    ErrToOut,  // 2>&1
+    OutToErr,  // >&2 (1>&2)
+    AllOut,    // &> (salida y errores al mismo archivo)
+    AllAppend, // &>>
 }
 
 pub fn lex(line: &str) -> Result<Vec<Tok>, String> {
@@ -186,14 +190,23 @@ pub fn lex(line: &str) -> Result<Vec<Tok>, String> {
             '|' if nx == Some('|') => (out.push(Tok::Or), i += 2).1,
             '|' => (out.push(Tok::Pipe), i += 1).1,
             '&' if nx == Some('&') => (out.push(Tok::And), i += 2).1,
+            '&' if nx == Some('>') && c.get(i + 2) == Some(&'>') => (out.push(Tok::AllAppend), i += 3).1,
+            '&' if nx == Some('>') => (out.push(Tok::AllOut), i += 2).1,
             '&' | ';' => (out.push(Tok::Semi), i += 1).1,
+            '>' if nx == Some('&') && c.get(i + 2) == Some(&'2') => (out.push(Tok::OutToErr), i += 3).1,
+            '>' if nx == Some('&') && c.get(i + 2) == Some(&'1') => i += 3, // >&1: ya va ahí
             '>' if nx == Some('>') => (out.push(Tok::Append), i += 2).1,
             '>' => (out.push(Tok::Out), i += 1).1,
+            // 1> y 1>> son > y >> (y 1>&2, >&2)
+            '1' if nx == Some('>') => i += 1,
             '<' => (out.push(Tok::In), i += 1).1,
             '2' if nx == Some('>') => {
                 if c.get(i + 2) == Some(&'&') && c.get(i + 3) == Some(&'1') {
                     out.push(Tok::ErrToOut);
                     i += 4;
+                } else if c.get(i + 2) == Some(&'>') {
+                    out.push(Tok::ErrAppend);
+                    i += 3;
                 } else {
                     out.push(Tok::ErrOut);
                     i += 2;
@@ -326,7 +339,9 @@ pub struct Redirs {
     pub stdin: Option<Word>,
     pub stdout: Option<(Word, bool)>, // (destino, append)
     pub stderr: Option<Word>,
+    pub err_append: bool,
     pub err_to_out: bool,
+    pub out_to_err: bool,
 }
 
 #[derive(Debug, Default)]
@@ -365,7 +380,8 @@ pub fn parse(toks: Vec<Tok>) -> Result<Vec<(Conn, Pipeline)>, String> {
         match t {
             Tok::Word(w) => cur.argv.push(w),
             Tok::ErrToOut => cur.redir.err_to_out = true,
-            Tok::Out | Tok::Append | Tok::In | Tok::ErrOut => {
+            Tok::OutToErr => cur.redir.out_to_err = true,
+            Tok::Out | Tok::Append | Tok::In | Tok::ErrOut | Tok::ErrAppend | Tok::AllOut | Tok::AllAppend => {
                 let Some(Tok::Word(target)) = it.next() else {
                     return Err("falta el archivo después de la redirección".into());
                 };
@@ -373,7 +389,14 @@ pub fn parse(toks: Vec<Tok>) -> Result<Vec<(Conn, Pipeline)>, String> {
                     Tok::Out => cur.redir.stdout = Some((target, false)),
                     Tok::Append => cur.redir.stdout = Some((target, true)),
                     Tok::In => cur.redir.stdin = Some(target),
-                    _ => cur.redir.stderr = Some(target),
+                    Tok::AllOut | Tok::AllAppend => {
+                        cur.redir.stdout = Some((target, matches!(t, Tok::AllAppend)));
+                        cur.redir.err_to_out = true;
+                    }
+                    _ => {
+                        cur.redir.stderr = Some(target);
+                        cur.redir.err_append = matches!(t, Tok::ErrAppend);
+                    }
                 }
             }
             Tok::Pipe => {
@@ -415,4 +438,30 @@ pub fn parse(toks: Vec<Tok>) -> Result<Vec<(Conn, Pipeline)>, String> {
         return Err("falta un comando después de && / ||".into());
     }
     Ok(list)
+}
+
+#[cfg(test)]
+mod redir_tests {
+    use super::*;
+
+    fn one(line: &str) -> Redirs {
+        let mut l = parse(lex(line).unwrap()).unwrap();
+        let (_, mut pl) = l.remove(0);
+        pl.remove(0).redir
+    }
+
+    #[test]
+    fn redirections() {
+        assert!(one("echo hola >&2").out_to_err);
+        assert!(one("echo hola 1>&2").out_to_err);
+        let r = one("echo hola 1>uno.txt");
+        assert!(r.stdout.is_some_and(|(_, append)| !append));
+        let r = one("nada 2>>err.txt");
+        assert!(r.stderr.is_some() && r.err_append);
+        let r = one("cargo build &> todo.log");
+        assert!(r.err_to_out && r.stdout.is_some_and(|(_, append)| !append));
+        let r = one("cargo build &>> todo.log");
+        assert!(r.err_to_out && r.stdout.is_some_and(|(_, append)| append));
+        assert!(one("echo 21>x").stdout.is_some());
+    }
 }

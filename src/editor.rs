@@ -118,6 +118,7 @@ impl Ed<'_> {
             // Una tecla que ya estaba en cola mientras se procesaba la anterior viene de
             // un pegado (nadie teclea tan rápido).
             let burst = self.queued;
+            let t0 = std::time::Instant::now();
             for _ in 0..k.repeat {
                 let before = (self.buf.clone(), self.pos);
                 let yank = self.yank;
@@ -149,6 +150,12 @@ impl Ed<'_> {
                     self.pos = self.buf.len();
                 }
                 self.render(true);
+            }
+            // Una tecla que tarda (resaltado, sugerencias, dibujo): se anota para saber dónde
+            // se atasca la escritura. Sin el texto de la línea, que puede llevar claves.
+            let d = t0.elapsed();
+            if d >= std::time::Duration::from_secs(1) {
+                log_wait(&format!("shell: procesar y dibujar una tecla tardó {:.1} s (línea de {} caracteres)", d.as_secs_f64(), self.buf.chars().count()));
             }
         }
     }
@@ -224,8 +231,21 @@ impl Ed<'_> {
             }
         }
         match (k.vk, ch) {
+            // \n (Ctrl+Enter): un salto de línea dentro de un pegado (lucqa-term los manda
+            // así). Se guarda la línea para revisarla, nunca se ejecuta.
+            (_, 0x0A) => {
+                self.pasted.push(std::mem::take(&mut self.buf));
+                self.pos = 0;
+                self.nav = None;
+                self.mark = None;
+                return None;
+            }
             (VK_RETURN, _) | (_, 0x0D) if !ctrl_only || ch == 0x0D => {
-                if burst || term::key_waiting() {
+                // En lucqa-term los pegados llegan con \n: un Enter es siempre de verdad,
+                // aunque venga junto a otras teclas (al teclear mientras corría una orden o
+                // con el equipo lento). En otras terminales se adivina: lo que llega de golpe
+                // es un pegado.
+                if !self.marks && (burst || term::key_waiting()) {
                     // Salto de línea dentro de un pegado: se guarda, no se ejecuta.
                     self.pasted.push(std::mem::take(&mut self.buf));
                     self.pos = 0;
@@ -874,6 +894,8 @@ fn highlight_sel(sh: &Shell, s: &str, sel: Option<(usize, usize)>) -> String {
         let assignment = at_cmd && bare.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_'));
         let base = if assignment {
             "36"
+        } else if at_cmd && term::is_remote(&bare) {
+            "" // en la red: comprobarla tarda segundos en cada tecla
         } else if at_cmd {
             if is_known(sh, bare.trim_start_matches('@')) {
                 "32"
@@ -884,7 +906,7 @@ fn highlight_sel(sh: &Shell, s: &str, sel: Option<(usize, usize)>) -> String {
             }
         } else if (bare.starts_with('-') && bare.len() > 1) || exec::is_switch(&bare) {
             "38;5;245"
-        } else if path_exists(&bare) {
+        } else if !term::is_remote(&bare) && path_exists(&bare) {
             "4"
         } else {
             ""
@@ -946,6 +968,19 @@ fn highlight_sel(sh: &Shell, s: &str, sel: Option<(usize, usize)>) -> String {
         out.push_str("\x1b[0m");
     }
     out
+}
+
+/// Anota en ~/.lucqa_esperas.log algo que tardó (el mismo archivo que usa lucqa-term).
+pub fn log_wait(msg: &str) {
+    use std::io::Write;
+    let path = Path::new(&crate::parse::home()).join(".lucqa_esperas.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let t = term::now();
+        let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  lucqa  {msg}", t.year, t.month, t.day, t.hour, t.minute, t.second);
+    }
 }
 
 /// ¿Existe esta orden? Internos, alias, comandos de cmd, ejecutables del PATH o rutas.

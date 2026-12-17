@@ -372,12 +372,41 @@ fn targets(a: &[String], usage: &str) -> Result<(String, Vec<(PathBuf, PathBuf)>
     Ok((f, v))
 }
 
+/// ¿Queda `dst` dentro de la carpeta `src` (o es ella)? `dst` puede no existir aún.
+fn inside_itself(src: &Path, dst: &Path) -> bool {
+    let Ok(s) = fs::canonicalize(src) else { return false };
+    let d = match fs::canonicalize(dst) {
+        Ok(d) => d,
+        Err(_) => {
+            // Se sube hasta la primera carpeta que existe y se le añade el resto.
+            let mut base = dst.to_path_buf();
+            let mut rest = Vec::new();
+            loop {
+                if let Ok(c) = fs::canonicalize(&base) {
+                    break rest.iter().rev().fold(c, |p: PathBuf, n| p.join(n));
+                }
+                match (base.file_name().map(|n| n.to_owned()), base.parent()) {
+                    (Some(n), Some(p)) => {
+                        rest.push(n);
+                        base = if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() };
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    };
+    d.starts_with(&s)
+}
+
 fn cp(a: &[String]) -> R {
     let (f, pairs) = targets(a, "cp [-r] origen... destino")?;
     for (s, d) in pairs {
         let r = if s.is_dir() {
             if !f.contains(['r', 'R']) {
                 return Err(format!("{}: es un directorio (usa -r)", s.display()));
+            }
+            if inside_itself(&s, &d) {
+                return Err(format!("{}: no se puede copiar una carpeta dentro de sí misma", s.display()));
             }
             copy_tree(&s, &d)
         } else {
@@ -405,7 +434,21 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
 fn mv(a: &[String]) -> R {
     let (_, pairs) = targets(a, "mv origen... destino")?;
     for (s, d) in pairs {
-        fs::rename(&s, &d).map_err(|e| format!("{}: {}", s.display(), msg(&e)))?;
+        if s.is_dir() && inside_itself(&s, &d) {
+            return Err(format!("{}: no se puede mover una carpeta dentro de sí misma", s.display()));
+        }
+        let moved = match fs::rename(&s, &d) {
+            // Otra unidad (Windows: error 17; Unix: EXDEV 18): copiar y borrar el original.
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 }) => {
+                if s.is_dir() {
+                    copy_tree(&s, &d).and_then(|_| fs::remove_dir_all(&s))
+                } else {
+                    fs::copy(&s, &d).and_then(|_| fs::remove_file(&s))
+                }
+            }
+            r => r,
+        };
+        moved.map_err(|e| format!("{}: {}", s.display(), msg(&e)))?;
     }
     Ok(0)
 }

@@ -192,6 +192,27 @@ pub fn raw_input() -> Option<Mode> {
     Some(old)
 }
 
+/// ¿Está en la red? (`\\servidor\x`, `//servidor/x` o una unidad de red mapeada). Mirar
+/// si existe algo ahí puede tardar segundos: el editor no lo hace en cada tecla.
+pub fn is_remote(p: &str) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let p = p.trim_matches('"');
+    let up = p.to_ascii_uppercase().replace('/', "\\");
+    if let Some(rest) = up.strip_prefix("\\\\") {
+        // \\?\C:\ y \\.\ son locales; \\?\UNC\ es de red
+        return !(rest.starts_with("?\\") || rest.starts_with(".\\")) || rest.starts_with("?\\UNC\\");
+    }
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let root: Vec<u16> = format!("{}:\\\0", b[0] as char).encode_utf16().collect();
+        return unsafe { GetDriveTypeW(root.as_ptr()) } == 4; // DRIVE_REMOTE
+    }
+    false
+}
+
 /// Espera la siguiente pulsación.
 pub fn read_key() -> io::Result<Key> {
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };

@@ -25,7 +25,8 @@ pub fn danger(line: &str) -> Option<String> {
         match cmd.as_str() {
             "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" if recursive || cmd == "del" || cmd == "erase" => {
                 for t in targets {
-                    if let Some(what) = vital(t) {
+                    // También con las variables ya sustituidas: `rm -rf $NOEXISTE/` es `rm -rf /`.
+                    if let Some(what) = vital(t).or_else(|| vital(&expand_vars(t))) {
                         return Some(format!("esto borraría {what}"));
                     }
                 }
@@ -40,6 +41,40 @@ pub fn danger(line: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Sustituye `$NOMBRE`, `${NOMBRE}` y `%NOMBRE%` por su valor (vacío si no existe).
+fn expand_vars(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let ident = |x: char| x.is_alphanumeric() || x == '_';
+    while i < c.len() {
+        let (name, next) = match c[i] {
+            '$' if c.get(i + 1) == Some(&'{') => match c[i + 2..].iter().position(|&x| x == '}') {
+                Some(j) => (c[i + 2..i + 2 + j].iter().collect::<String>(), i + 3 + j),
+                None => (String::new(), i),
+            },
+            '$' => {
+                let n: String = c[i + 1..].iter().take_while(|&&x| ident(x)).collect();
+                let len = n.chars().count();
+                (n, i + 1 + len)
+            }
+            '%' => match c[i + 1..].iter().position(|&x| x == '%') {
+                Some(j) if j > 0 && c[i + 1..i + 1 + j].iter().all(|&x| ident(x)) => (c[i + 1..i + 1 + j].iter().collect(), i + 2 + j),
+                _ => (String::new(), i),
+            },
+            _ => (String::new(), i),
+        };
+        if name.is_empty() {
+            out.push(c[i]);
+            i += 1;
+        } else {
+            out.push_str(&std::env::var(&name).unwrap_or_default());
+            i = next;
+        }
+    }
+    out
 }
 
 fn is_drive(s: &str) -> bool {
@@ -174,6 +209,10 @@ mod tests {
         assert!(danger("rm -rf ./node_modules").is_none());
         assert!(danger("rm archivo.txt").is_none());
         assert!(danger("ls /").is_none());
+        // Variables vacías o que apuntan a algo vital
+        assert!(danger("rm -rf $LUCQA_NO_EXISTE_XYZ/").is_some());
+        assert!(danger("rm -rf ${LUCQA_NO_EXISTE_XYZ}/*").is_some());
+        assert!(danger("rm -rf $LUCQA_NO_EXISTE_XYZ/build").is_none());
     }
 
     #[cfg(unix)]
