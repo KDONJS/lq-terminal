@@ -10,9 +10,11 @@
 
 #[path = "../../glyphs.rs"]
 mod glyphs;
+mod layout;
 mod pty;
 mod session;
 mod status;
+mod trace;
 mod vt;
 #[path = "../../width.rs"]
 mod width;

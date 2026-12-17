@@ -127,6 +127,16 @@ pub fn all() -> (Vec<Opt>, usize) {
             kind: choices(&[("", "Pestañas y agentes"), ("tabs", "Solo pestañas"), ("0", "Nada")]),
         },
         Opt {
+            key: "LUCQA_AGENT_LIST",
+            label: "Lista de agentes",
+            hint: if cfg!(windows) {
+                "Una columna a la izquierda con los agentes de todas las pestañas, los que te necesitan primero (Ctrl+Mayús+B)."
+            } else {
+                "Una columna a la izquierda con los agentes de todas las pestañas, los que te necesitan primero (⌘⇧B)."
+            },
+            kind: choices(&[("", "No"), ("1", "Sí")]),
+        },
+        Opt {
             key: "LUCQA_AGENT_NOTIFY",
             label: "Avisar cuando un agente termina",
             hint: if cfg!(windows) {

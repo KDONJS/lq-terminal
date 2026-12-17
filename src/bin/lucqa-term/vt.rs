@@ -101,6 +101,9 @@ pub struct Term {
     /// Línea que se está editando en la shell (OSC 133;L): (cursor, largo, inicio de la
     /// selección), en caracteres. Con eso el ratón puede seleccionar y colocar el cursor.
     pub edit: Option<(usize, usize, Option<usize>)>,
+    /// El editor de línea de lucqa está leyendo (OSC 133;L hasta 133;C): los saltos de
+    /// línea de un pegado se le mandan como \n, para que no los tome por Enter.
+    pub line_editor: bool,
     inter: u8,
     pub title: Option<String>,
     pub replies: Vec<u8>,
@@ -108,9 +111,14 @@ pub struct Term {
     pub progress: Option<(u8, u8)>, // OSC 9;4: (estado, %) pendiente de aplicar
     pub bell: bool,
     pub notify: Option<String>, // notificación del programa (OSC 9;texto u OSC 777;notify)
+    /// Informes OSC 7501 de su estado que el programa mandó y aún no se han aplicado.
+    pub reports: Vec<Report>,
+    reported: bool, // algún programa mandó un 7501 desde el último prompt
     // analizador
     state: State,
     params: Vec<u16>,
+    subs: Vec<bool>, // el parámetro del mismo índice va tras ':' (subparámetro del anterior)
+    colon: bool,     // el último separador fue ':'
     cur: Option<u32>,
     private: u8,
     osc: Vec<u8>,
@@ -151,6 +159,7 @@ impl Term {
             last_fail: None,
             cursor_style: 0,
             edit: None,
+            line_editor: false,
             inter: 0,
             title: None,
             replies: Vec::new(),
@@ -158,8 +167,12 @@ impl Term {
             progress: None,
             bell: false,
             notify: None,
+            reports: Vec::new(),
+            reported: false,
             state: State::Ground,
             params: Vec::new(),
+            subs: Vec::new(),
+            colon: false,
             cur: None,
             private: 0,
             osc: Vec::new(),
@@ -189,13 +202,14 @@ impl Term {
                     self.cur = Some(v.min(65535));
                 }
                 b';' | b':' => {
-                    self.params.push(self.cur.take().unwrap_or(0) as u16);
+                    self.push_param();
+                    self.colon = b == b':';
                 }
                 b'<'..=b'?' => self.private = b,
                 b' '..=b'/' => self.inter = b,
                 0x40..=0x7E => {
-                    if let Some(v) = self.cur.take() {
-                        self.params.push(v as u16);
+                    if self.cur.is_some() || self.colon {
+                        self.push_param();
                     }
                     self.state = State::Ground;
                     self.csi(b);
@@ -223,6 +237,12 @@ impl Term {
             },
             State::Charset => self.state = State::Ground,
         }
+    }
+
+    /// Cierra el parámetro que se estaba leyendo (vacío = 0).
+    fn push_param(&mut self) {
+        self.params.push(self.cur.take().unwrap_or(0) as u16);
+        self.subs.push(self.colon);
     }
 
     fn ground(&mut self, b: u8) {
@@ -263,6 +283,8 @@ impl Term {
             b'[' => {
                 self.state = State::Csi;
                 self.params.clear();
+                self.subs.clear();
+                self.colon = false;
                 self.cur = None;
                 self.private = 0;
                 self.inter = 0;
@@ -370,13 +392,17 @@ impl Term {
             let blank = self.blank_row();
             self.grid.insert(self.bottom, blank);
             if self.top == 0 && !self.in_alt() {
-                self.scrollback.push_back(compact(row));
-                self.sb_added += 1;
-                if self.scrollback.len() > self.max_sb {
-                    self.scrollback.pop_front();
-                    self.sb_base += 1;
-                }
+                self.push_history(row);
             }
+        }
+    }
+
+    fn push_history(&mut self, row: Row) {
+        self.scrollback.push_back(compact(row));
+        self.sb_added += 1;
+        if self.scrollback.len() > self.max_sb {
+            self.scrollback.pop_front();
+            self.sb_base += 1;
         }
     }
 
@@ -573,15 +599,24 @@ impl Term {
             self.attr = Attr::DEFAULT;
             return;
         }
-        let p = self.params.clone();
+        let (p, subs) = (self.params.clone(), self.subs.clone());
         let mut i = 0;
         while i < p.len() {
+            // Un grupo: el parámetro y sus subparámetros (`38:2::r:g:b`, `4:3`).
+            let mut j = i + 1;
+            while j < p.len() && subs[j] {
+                j += 1;
+            }
+            let sub = &p[i + 1..j];
+            let mut next = j;
             match p[i] {
                 0 => self.attr = Attr::DEFAULT,
                 1 => self.attr.flags |= BOLD,
                 2 => self.attr.flags |= DIM,
                 3 => self.attr.flags |= ITALIC,
-                4 => self.attr.flags |= UNDER,
+                // 4:0 quita el subrayado; 4:1..4:5 son sus estilos (recto, doble, ondulado…)
+                4 if sub.first() == Some(&0) => self.attr.flags &= !UNDER,
+                4 | 21 => self.attr.flags |= UNDER,
                 7 => self.attr.flags |= INVERSE,
                 22 => self.attr.flags &= !(BOLD | DIM),
                 23 => self.attr.flags &= !ITALIC,
@@ -593,35 +628,40 @@ impl Term {
                 v @ 100..=107 => self.attr.bg = Color::Idx((v - 100 + 8) as u8),
                 39 => self.attr.fg = Color::Default,
                 49 => self.attr.bg = Color::Default,
-                which @ (38 | 48) => {
-                    // 38;5;n  (paleta 256)   o   38;2;r;g;b  (color real)
-                    let c = match p.get(i + 1) {
-                        Some(5) => {
-                            let c = p.get(i + 2).map(|&v| Color::Idx(v as u8));
-                            i += 2;
-                            c
+                // 38 letra, 48 fondo, 58 color del subrayado (se lee y se ignora):
+                // 38;5;n y 38;2;r;g;b, o con ':' 38:5:n, 38:2:r:g:b y 38:2::r:g:b
+                which @ (38 | 48 | 58) => {
+                    let c = if !sub.is_empty() {
+                        match sub {
+                            [5, n, ..] => Some(Color::Idx(*n as u8)),
+                            [2, _, r, g, b, ..] | [2, r, g, b] => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
+                            _ => None,
                         }
-                        Some(2) => {
-                            let c = match (p.get(i + 2), p.get(i + 3), p.get(i + 4)) {
-                                (Some(&r), Some(&g), Some(&b)) => Some(Color::Rgb(r as u8, g as u8, b as u8)),
-                                _ => None,
-                            };
-                            i += 4;
-                            c
+                    } else {
+                        match p.get(i + 1) {
+                            Some(5) => {
+                                next = (i + 3).min(p.len());
+                                p.get(i + 2).map(|&v| Color::Idx(v as u8))
+                            }
+                            Some(2) => {
+                                next = (i + 5).min(p.len());
+                                match (p.get(i + 2), p.get(i + 3), p.get(i + 4)) {
+                                    (Some(&r), Some(&g), Some(&b)) => Some(Color::Rgb(r as u8, g as u8, b as u8)),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
                         }
-                        _ => None,
                     };
-                    if let Some(c) = c {
-                        if which == 38 {
-                            self.attr.fg = c;
-                        } else {
-                            self.attr.bg = c;
-                        }
+                    match (which, c) {
+                        (38, Some(c)) => self.attr.fg = c,
+                        (48, Some(c)) => self.attr.bg = c,
+                        _ => {}
                     }
                 }
                 _ => {}
             }
-            i += 1;
+            i = next;
         }
     }
 
@@ -655,15 +695,27 @@ impl Term {
                 let mut it = text.splitn(2, ';');
                 match it.next() {
                     Some("L") => {
+                        self.line_editor = true;
                         let n: Vec<Option<usize>> = it.next().unwrap_or("").split(';').map(|x| x.parse().ok()).collect();
                         self.edit = match n.as_slice() {
                             [Some(pos), Some(len)] => Some((*pos, *len, None)),
                             [Some(pos), Some(len), mark] => Some((*pos, *len, *mark)),
                             _ => None,
                         };
+                        // Cualquier programa puede mandarlo: con números absurdos, clic
+                        // en la línea reservaría memoria sin fin y la terminal se caería.
+                        if self.edit.is_some_and(|(p, l, m)| p > l || l > 100_000 || m.is_some_and(|m| m > l)) {
+                            self.edit = None;
+                        }
                     }
                     Some("A") if !self.in_alt() => {
                         self.edit = None;
+                        self.line_editor = false;
+                        // Vuelve el prompt: el programa que informaba de su estado ya salió
+                        // (aunque no lo dijera), y la pestaña vuelve a lo que se ve en el título.
+                        if std::mem::take(&mut self.reported) {
+                            self.push_report(Report { state: "clear", ..Report::default() });
+                        }
                         if self.prompts.back() != Some(&here) {
                             self.prompts.push_back(here);
                         }
@@ -673,6 +725,7 @@ impl Term {
                     }
                     Some("C") => {
                         self.edit = None;
+                        self.line_editor = false;
                         self.cmd_start = Some(here);
                     }
                     Some("D") => {
@@ -684,8 +737,21 @@ impl Term {
                         }
                     }
                     Some("X") => {
-                        if let Some(path) = it.next() {
-                            let _ = std::fs::write(path, self.fail_text());
+                        // Lo puede mandar cualquier texto que se muestre (un `cat`, un
+                        // servidor SSH): solo se escribe el temporal que pide la shell, y
+                        // nuevo, nunca encima de otro archivo.
+                        // Se escribe aparte y se renombra: la shell nunca lo lee a medias.
+                        if let Some(path) = it.next().filter(|p| fail_file_ok(p)) {
+                            use std::io::Write;
+                            let part = format!("{path}.part");
+                            let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&part);
+                            if let Ok(mut f) = file {
+                                let ok = f.write_all(self.fail_text().as_bytes()).is_ok();
+                                drop(f);
+                                if !(ok && !std::path::Path::new(path).exists() && std::fs::rename(&part, path).is_ok()) {
+                                    let _ = std::fs::remove_file(&part);
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -704,6 +770,13 @@ impl Term {
                 } else {
                     0
                 };
+            }
+            // El estado que el propio programa dice (Program Status Protocol de herdr).
+            "7501" => {
+                if let Some(r) = status_report(text) {
+                    self.reported = true;
+                    self.push_report(r);
+                }
             }
             // ConEmu / Windows Terminal: 9;9;"carpeta"  y  9;4;estado;progreso
             "9" => {
@@ -729,6 +802,15 @@ impl Term {
         }
     }
 
+    /// Unos pocos pendientes bastan (se aplican en cuanto la ventana se entera); un programa
+    /// que mande miles entre dos lecturas no hace crecer la memoria.
+    fn push_report(&mut self, r: Report) {
+        if self.reports.len() >= 32 {
+            self.reports.remove(0);
+        }
+        self.reports.push(r);
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.max(2), rows.max(1));
         if cols == self.cols && rows == self.rows {
@@ -740,28 +822,31 @@ impl Term {
             }
         };
         fit(&mut self.grid);
+        let mut to_history = Vec::new();
         if rows < self.rows {
-            // Primero quitamos líneas vacías de abajo; si no basta, las de arriba van al historial.
-            let mut excess = self.rows - rows;
-            while excess > 0 && self.grid.len() - 1 > self.cy {
-                self.grid.pop();
-                excess -= 1;
-            }
-            for _ in 0..excess {
-                let row = self.grid.remove(0);
-                if !self.in_alt() {
-                    self.scrollback.push_back(compact(row));
-                }
-                self.cy = self.cy.saturating_sub(1);
+            let mut cy = self.cy;
+            let top = shrink(&mut self.grid, &mut cy, rows);
+            self.cy = cy;
+            if !self.in_alt() {
+                to_history = top;
             }
         } else {
             for _ in self.rows..rows {
                 self.grid.push(vec![Cell::blank(Attr::DEFAULT); cols]);
             }
         }
-        if let Some((g, _, _)) = &mut self.alt_saved {
+        // Con vim o similar abiertos, la pantalla de la shell espera guardada: se encoge
+        // igual (lo de arriba al historial), sin perder el prompt de abajo.
+        if let Some((g, _, y)) = &mut self.alt_saved {
             fit(g);
-            g.resize(rows, vec![Cell::blank(Attr::DEFAULT); cols]);
+            if rows < g.len() {
+                to_history = shrink(g, y, rows);
+            } else {
+                g.resize(rows, vec![Cell::blank(Attr::DEFAULT); cols]);
+            }
+        }
+        for row in to_history {
+            self.push_history(row);
         }
         self.cols = cols;
         self.rows = rows;
@@ -864,6 +949,106 @@ impl Term {
     }
 }
 
+/// Encoge una pantalla a `rows` filas: primero se quitan las de debajo del cursor; si no
+/// basta, las de arriba, que se devuelven (para el historial).
+fn shrink(g: &mut Vec<Row>, cy: &mut usize, rows: usize) -> Vec<Row> {
+    let mut excess = g.len().saturating_sub(rows);
+    while excess > 0 && g.len() - 1 > *cy {
+        g.pop();
+        excess -= 1;
+    }
+    *cy = cy.saturating_sub(excess);
+    g.drain(..excess).collect()
+}
+
+/// ¿Es el archivo en el que la shell pide la salida de la orden que falló (OSC 133;X)?
+/// Solo `lucqa-salida-<número>.txt` en la carpeta temporal.
+fn fail_file_ok(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let num = name.strip_prefix("lucqa-salida-").and_then(|r| r.strip_suffix(".txt")).unwrap_or("");
+    let tmp = std::env::temp_dir();
+    let same_dir = |a: &std::path::Path, b: &std::path::Path| {
+        let norm = |x: &std::path::Path| x.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        norm(a) == norm(b)
+    };
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && p.parent().is_some_and(|d| same_dir(d, &tmp)) && !path.contains("..")
+}
+
+/// Texto pegado sin caracteres de control (salvo tabulador y saltos de línea): uno que
+/// lleve `ESC [201~` podría cerrar el pegado antes de tiempo y ejecutar lo que sigue.
+pub fn clean_paste(s: &str) -> String {
+    s.chars().filter(|&c| matches!(c, '\t' | '\r' | '\n') || !c.is_control()).collect()
+}
+
+/// Un informe OSC 7501 (el «Program Status Protocol» de herdr: https://herdr.dev/core/):
+/// `ESC ] 7501 ; state=…:id=…:kind=…:progress=N:app=…:title=<base64>:msg=<base64> ESC \`.
+/// Solo `state` es obligatorio; `id` vacío es el registro principal del programa (los demás
+/// son registros hijos: un diálogo de confianza al arrancar, un subagente…).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    /// idle, working, done, blocked, error o clear (olvidar el registro).
+    pub state: &'static str,
+    pub id: String,
+    /// permission, question o auth: qué pide, si está bloqueado y lo dijo.
+    pub kind: &'static str,
+    pub progress: Option<u8>,
+    pub app: String,
+    pub title: String,
+    pub msg: String,
+}
+
+/// Lee un informe 7501. Lo escribe cualquier programa: palabras fuera de la lista, valores
+/// absurdos o base64 roto se descartan, y los textos salen sin caracteres de control.
+pub fn status_report(text: &str) -> Option<Report> {
+    const STATES: [&str; 6] = ["idle", "working", "done", "blocked", "error", "clear"];
+    const KINDS: [&str; 3] = ["permission", "question", "auth"];
+    let mut r = Report::default();
+    for field in text.split(':') {
+        let (k, v) = field.split_once('=').unwrap_or((field, ""));
+        match k {
+            "state" => r.state = STATES.into_iter().find(|s| *s == v)?,
+            "kind" => r.kind = KINDS.into_iter().find(|s| *s == v).unwrap_or(""),
+            "progress" => r.progress = v.parse::<u8>().ok().filter(|p| *p <= 100),
+            "id" => r.id = clean_field(v, 64),
+            "app" => r.app = clean_field(v, 64),
+            "title" => r.title = clean_field(&base64(v).unwrap_or_default(), 200),
+            "msg" => r.msg = clean_field(&base64(v).unwrap_or_default(), 500),
+            _ => {}
+        }
+    }
+    (!r.state.is_empty()).then_some(r)
+}
+
+fn clean_field(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
+}
+
+/// Base64 estándar (con o sin `=` al final) a texto; `None` si no lo es.
+fn base64(s: &str) -> Option<String> {
+    let s = s.trim_end_matches('=');
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    (bits < 6).then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Qué dice una notificación de un programa: OSC 9;texto (la de iTerm2; las de ConEmu,
 /// 9;número;…, no lo son) u OSC 777;notify;título;texto.
 pub fn notification(code: &str, text: &str) -> Option<String> {
@@ -886,6 +1071,36 @@ pub fn notification(code: &str, text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc_7501_status() {
+        let mut t = Term::new(20, 3);
+        // El ejemplo de https://herdr.dev/core/, con ST y con BEL.
+        t.feed(b"\x1b]7501;state=blocked:app=my-agent\x1b\\");
+        t.feed(b"\x1b]7501;state=working:progress=40:msg=bGVlIG1haW4ucnM=\x07");
+        let r = std::mem::take(&mut t.reports);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].state, r[0].app.as_str(), r[0].id.as_str()), ("blocked", "my-agent", ""));
+        assert_eq!((r[1].state, r[1].progress, r[1].msg.as_str()), ("working", Some(40), "lee main.rs"));
+        // Lo de un programa cualquiera: estados inventados, base64 roto, controles, de más.
+        assert_eq!(status_report("state=sleeping"), None);
+        assert_eq!(status_report("app=x"), None);
+        let r = status_report("state=blocked:kind=nope:progress=900:msg=@@:id=a\x07b:title=Gw==").unwrap();
+        assert_eq!((r.kind, r.progress, r.msg.as_str(), r.id.as_str(), r.title.as_str()), ("", None, "", "ab", ""));
+        assert_eq!(base64("aGk"), Some("hi".into()));
+        assert_eq!(base64("a"), None);
+        for _ in 0..100 {
+            t.feed(b"\x1b]7501;state=working\x1b\\");
+        }
+        assert_eq!(t.reports.len(), 32);
+        t.reports.clear();
+        // Al volver el prompt, el programa salió: se olvida su estado (una vez).
+        t.feed(b"\x1b]133;A\x07");
+        assert_eq!(t.reports, [Report { state: "clear", ..Report::default() }]);
+        t.reports.clear();
+        t.feed(b"\x1b]133;A\x07");
+        assert!(t.reports.is_empty());
+    }
 
     #[test]
     fn osc8_modes_and_compact_history() {
@@ -930,5 +1145,68 @@ mod tests {
         assert_eq!(t.cursor_style, 5);
         t.feed(b"\x1b[0 q");
         assert_eq!(t.cursor_style, 0);
+    }
+
+    #[test]
+    fn sgr_subparams() {
+        let mut t = Term::new(10, 2);
+        t.feed(b"\x1b[38:2::255:100:0mA\x1b[0m\x1b[4:3mB\x1b[0m\x1b[1;31m\x1b[4:0mC\x1b[0m\x1b[58;2;1;7;3mD\x1b[48:5:9mE");
+        let g = &t.grid[0];
+        assert_eq!(g[0].attr.fg, Color::Rgb(255, 100, 0));
+        assert_eq!(g[1].attr.flags, UNDER);
+        assert_eq!((g[2].attr.flags, g[2].attr.fg), (BOLD, Color::Idx(1)));
+        assert_eq!(g[3].attr.flags, 0);
+        assert_eq!(g[4].attr.bg, Color::Idx(9));
+        t.feed(b"\x1b[0;38;2;1;2;3;4mF");
+        assert_eq!((g_at(&t, 5).fg, g_at(&t, 5).flags), (Color::Rgb(1, 2, 3), UNDER));
+    }
+
+    fn g_at(t: &Term, x: usize) -> Attr {
+        t.grid[0][x].attr
+    }
+
+    #[test]
+    fn line_editor_flag() {
+        let mut t = Term::new(20, 3);
+        assert!(!t.line_editor);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;L;0;0;\x07");
+        assert!(t.line_editor);
+        t.feed(b"\x1b]133;L\x07"); // repasando un pegado: sin posiciones, pero sigue editando
+        assert!(t.line_editor && t.edit.is_none());
+        t.feed(b"\x1b]133;C\x07");
+        assert!(!t.line_editor);
+    }
+
+    #[test]
+    fn hostile_sequences() {
+        // OSC 133;X solo escribe el temporal de la shell, y nunca encima de otro archivo.
+        let tmp = std::env::temp_dir();
+        assert!(fail_file_ok(&tmp.join("lucqa-salida-123.txt").display().to_string()));
+        assert!(!fail_file_ok(&tmp.join("lucqa-salida-x.txt").display().to_string()));
+        assert!(!fail_file_ok(&tmp.join("otro.txt").display().to_string()));
+        assert!(!fail_file_ok("C:\\Users\\x\\.lucqarc"));
+        assert!(!fail_file_ok(&tmp.join("..").join("lucqa-salida-1.txt").display().to_string()));
+        let victim = tmp.join(format!("lucqa-prueba-{}.txt", std::process::id()));
+        let mut t = Term::new(20, 3);
+        t.feed(format!("\x1b]133;X;{}\x07", victim.display()).as_bytes());
+        assert!(!victim.exists());
+        // OSC 133;L con números enormes: se descarta (antes, un clic agotaba la memoria).
+        t.feed(b"$ \x1b]133;L;0;99999999999999999\x07");
+        assert!(t.edit.is_none());
+        assert_eq!(clean_paste("ls\x1b[201~\rrm x\u{9b}"), "ls[201~\rrm x");
+    }
+
+    #[test]
+    fn resize_keeps_main_screen_under_alt() {
+        let mut t = Term::new(40, 6);
+        for i in 0..6 {
+            t.feed(format!("linea{i}\r\n").as_bytes());
+        }
+        t.feed(b"PROMPT> \x1b[?1049h");
+        t.resize(40, 3);
+        t.feed(b"\x1b[?1049l");
+        let all = t.text_range((0, 0), (t.scrollback.len() + t.rows - 1, 40));
+        assert!(all.contains("linea5") && all.ends_with("PROMPT>"), "{all:?}");
+        assert_eq!(t.cy, 2);
     }
 }

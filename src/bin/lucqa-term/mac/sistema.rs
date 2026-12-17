@@ -12,24 +12,32 @@ use crate::session;
 pub(super) fn after_update(u: &mut Ui) {
     let active_app = unsafe { msg![bool; msg![Id; cls("NSApplication"), "sharedApplication"], "isActive"] };
     let mut tells = Vec::new();
-    for i in 0..u.tabs.len() {
+    for (i, pi) in u.all_panes() {
         let t = &mut u.tabs[i];
-        if let Some((what, body)) = t.tell.take() {
-            tells.push((t.sh.id, format!("{} {what}", t.label()), body));
+        // Con varios paneles, el aviso dice cuál.
+        // El nombre de la pestaña o, si no tiene, el título de ese panel (no el del activo).
+        let name = if t.panes.len() > 1 {
+            let who = t.name.clone().unwrap_or_else(|| strip_status(tab_label(&t.panes[pi].title)).to_string());
+            format!("{who} · panel {}", pi + 1)
+        } else {
+            t.label()
+        };
+        let p = &mut t.panes[pi];
+        if let Some((what, body)) = p.tell.take() {
+            tells.push((p.sh.id, format!("{name} {what}"), body));
         }
         // Una orden larga terminó (lucqa suena) sin mirar: el Dock rebota una vez.
-        if std::mem::take(&mut t.attention) && !active_app {
+        if std::mem::take(&mut p.attention) && !active_app {
             bounce(false);
         }
         // El agente salió hace un momento: ¿dejó procesos vivos (servidores MCP, `npm run dev`…)?
-        if t.left_check.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
-            t.left_check = None;
-            let (st, left) = u.leftovers(i);
+        if p.left_check.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+            p.left_check = None;
+            let (st, left) = leftovers_of(p);
             if !left.is_empty() {
-                let mem: u64 = st.procs.iter().filter(|p| left.contains(&p.pid)).map(|p| p.mem).sum();
-                let t = &u.tabs[i];
+                let mem: u64 = st.procs.iter().filter(|q| left.contains(&q.pid)).map(|q| q.mem).sum();
                 let body = format!("{} siguen vivos ({}). Clic derecho en la pestaña → Terminar los que quedaron vivos.", left.len(), mb(mem));
-                tells.push((t.sh.id, format!("{} dejó procesos vivos", t.label()), body));
+                tells.push((p.sh.id, format!("{name} dejó procesos vivos"), body));
             }
         }
     }
@@ -64,8 +72,8 @@ fn bounce(critical: bool) {
 /// Al volver a lucqa-term: a la pestaña que avisó (como pulsar el aviso en Windows).
 pub(super) extern "C" fn app_active(_: Id, _: Sel, _note: Id) {
     with_ui(|u| {
-        if let Some(i) = u.pending.take().and_then(|id| u.index_of(id)) {
-            u.select(i);
+        if let Some((i, p)) = u.pending.take().and_then(|sh| u.find_pane(sh)) {
+            u.go_pane(i, p);
         }
     });
 }
@@ -111,7 +119,12 @@ pub(super) fn autosave(u: &mut Ui) {
         return;
     }
     u.session_at = Instant::now();
-    let sig = session::signature(u.tabs.iter().map(|t| (t.cwd.as_deref(), t.title.as_str(), t.name.as_deref(), t.agent != Agent::No)), u.active);
+    let panes = u.tabs.iter().flat_map(|t| t.panes.iter().map(move |p| (p.cwd.as_deref(), p.title.as_str(), t.name.as_deref(), p.agent != Agent::No)));
+    let mut sig = session::signature(panes, u.active);
+    // También cómo se reparten y cuál es el panel activo de cada pestaña.
+    for t in &u.tabs {
+        sig += &format!("\n{} {}", t.layout.encode(&|id| t.pane_index(id).unwrap_or(0)), t.focus);
+    }
     if sig != u.session_sig {
         u.session_sig = sig;
         write_session(u);
@@ -122,18 +135,29 @@ fn write_session(u: &mut Ui) {
     if u.session_saved || u.quake || !shell_argv(&[])[0].ends_with("lucqa") {
         return;
     }
-    let info: Vec<(String, String, Option<session::Kind>)> = u
-        .tabs
+    // Cada panel, una línea; la primera de una pestaña con paneles dice cómo se reparten.
+    let all = u.all_panes();
+    let info: Vec<(String, String, Option<session::Kind>)> = all
         .iter()
-        .map(|t| {
+        .map(|&(i, p)| {
+            let t = &u.tabs[i].panes[p];
             let st = tab_stats(t.sh.pty.pid as u32, None);
             (t.cwd.clone().unwrap_or_default(), strip_status(tab_label(&t.title)).to_string(), session::agent_kind(&st.procs))
         })
         .collect();
     let runs = session::resume_commands(&info);
-    let saved: Vec<session::Saved> =
-        u.tabs.iter().zip(info.into_iter().zip(runs)).map(|(t, ((cwd, _, _), run))| session::Saved { cwd, name: t.name.clone(), run }).collect();
-    session::save(&saved, u.active);
+    let saved: Vec<session::Saved> = all
+        .iter()
+        .zip(info.into_iter().zip(runs))
+        .map(|(&(i, p), ((cwd, _, _), run))| {
+            let t = &u.tabs[i];
+            let first = p == 0;
+            let layout = (first && t.panes.len() > 1).then(|| t.layout.encode(&|id| t.pane_index(id).unwrap_or(0)));
+            session::Saved { cwd, name: if first { t.name.clone() } else { None }, run, layout }
+        })
+        .collect();
+    let active = all.iter().position(|&(i, p)| i == u.active && p == u.tabs[i].focus).unwrap_or(0);
+    session::save(&saved, active);
 }
 
 /// Al abrir: las pestañas de la última vez (Opciones → «Al abrir, restaurar»). Devuelve si
@@ -145,25 +169,58 @@ pub(super) fn restore_session(u: &mut Ui) -> bool {
     }
     let Some((saved, active)) = session::load() else { return false };
     let argv = shell_argv(&[]);
-    for s in saved {
-        let cwd = (!s.cwd.is_empty() && std::path::Path::new(&s.cwd).is_dir()).then_some(s.cwd);
-        // El agente vuelve en su conversación: lucqa lo ejecuta como su primera orden.
-        let run = if mode.trim().is_empty() { s.run.as_deref() } else { None };
-        if let Some(r) = run {
+    let dir = |s: &session::Saved| (!s.cwd.is_empty() && std::path::Path::new(&s.cwd).is_dir()).then(|| s.cwd.clone());
+    // El agente vuelve en su conversación: lucqa lo ejecuta como su primera orden.
+    let run_of = |s: &session::Saved| if mode.trim().is_empty() { s.run.clone() } else { None };
+    // Dónde quedó cada línea guardada: (pestaña, panel), para volver a la activa.
+    let mut place: Vec<Option<(usize, usize)>> = vec![None; saved.len()];
+    let mut k = 0;
+    while k < saved.len() {
+        let s = &saved[k];
+        // Una pestaña con paneles ocupa varias líneas seguidas.
+        let group = s.layout.as_deref().and_then(Node::decode).filter(|(_, n)| k + n <= saved.len());
+        let n = group.as_ref().map_or(1, |g| g.1);
+        if let Some(r) = run_of(s) {
             env::set_var("LUCQA_RUN", r);
         }
-        let ok = u.open(&argv, cwd.as_deref());
+        let ok = u.open(&argv, dir(s).as_deref());
         env::remove_var("LUCQA_RUN");
-        if ok {
-            if let Some(t) = u.tabs.last_mut() {
-                t.name = s.name;
-            }
+        if !ok {
+            k += n;
+            continue;
         }
+        let ti = u.tabs.len() - 1;
+        u.tabs[ti].name = s.name.clone();
+        place[k] = Some((ti, 0));
+        if let Some((mut layout, n)) = group {
+            let mut ids = vec![Some(u.tabs[ti].panes[0].sh.id)];
+            for j in 1..n {
+                let s = &saved[k + j];
+                if let Some(r) = run_of(s) {
+                    env::set_var("LUCQA_RUN", r);
+                }
+                let pane = u.spawn_pane(&argv, dir(s).as_deref(), 100, 30);
+                env::remove_var("LUCQA_RUN");
+                ids.push(pane.as_ref().map(|p| p.sh.id));
+                if let Some(pane) = pane {
+                    u.tabs[ti].panes.push(pane);
+                    place[k + j] = Some((ti, u.tabs[ti].panes.len() - 1));
+                } else {
+                    layout.remove(j); // no arrancó: su hermano ocupa su sitio
+                }
+            }
+            layout.map(&|j| ids[j].unwrap_or(0));
+            u.tabs[ti].layout = layout;
+        }
+        k += n;
     }
     if u.tabs.is_empty() {
         return false;
     }
-    u.select(active.min(u.tabs.len() - 1));
+    let (ti, pi) = place.get(active).copied().flatten().unwrap_or((u.tabs.len() - 1, 0));
+    u.select(ti);
+    u.tabs[ti].focus = pi;
+    u.sync_title();
     true
 }
 

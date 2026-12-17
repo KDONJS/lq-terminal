@@ -11,6 +11,10 @@ pub struct Saved {
     pub cwd: String,
     pub name: Option<String>,
     pub run: Option<String>, // orden que vuelve a abrir su agente
+    /// En la primera terminal de una pestaña con paneles: cómo se reparten. Las siguientes
+    /// líneas (tantas como paneles menos una) son los demás paneles de esa pestaña. Una
+    /// versión anterior de lucqa-term ignora este campo y abre cada panel como pestaña.
+    pub layout: Option<String>,
 }
 
 /// La carpeta del usuario (en Windows %USERPROFILE%, en Unix $HOME).
@@ -32,7 +36,11 @@ pub fn save(tabs: &[Saved], active: usize) {
     let mut out = String::from("# Pestañas de lucqa-term al cerrar la ventana; se vuelven a abrir al arrancar.\n");
     out += &format!("activa={active}\n");
     for t in tabs {
-        out += &format!("pestaña={}\t{}\t{}\n", clean(&t.cwd), clean(t.name.as_deref().unwrap_or("")), clean(t.run.as_deref().unwrap_or("")));
+        out += &format!("pestaña={}\t{}\t{}", clean(&t.cwd), clean(t.name.as_deref().unwrap_or("")), clean(t.run.as_deref().unwrap_or("")));
+        if let Some(l) = &t.layout {
+            out += &format!("\t{}", clean(l));
+        }
+        out.push('\n');
     }
     // Atómico: primero un archivo aparte, forzado al disco (`sync_all`: si se va la luz, el
     // sistema podría tenerlo aún en caché), y luego se renombra. Así un corte nunca deja una
@@ -78,7 +86,8 @@ pub fn load() -> Option<(Vec<Saved>, usize)> {
             let mut it = t.split('\t');
             let opt = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
             let cwd = it.next().unwrap_or("").trim().to_string();
-            tabs.push(Saved { cwd, name: opt(it.next()), run: opt(it.next()) });
+            let (name, run, layout) = (opt(it.next()), opt(it.next()), opt(it.next()));
+            tabs.push(Saved { cwd, name, run, layout });
         }
     }
     (!tabs.is_empty()).then_some((tabs, active))
